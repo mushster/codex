@@ -922,6 +922,8 @@ impl Session {
         git_enrichment_policy: GitEnrichmentPolicy,
         windows_sandbox_proxy_settings_mode: codex_sandboxing::WindowsSandboxProxySettingsMode,
     ) -> anyhow::Result<Arc<Self>> {
+        let is_child = session_source.parent_thread_id().is_some();
+        let init_started = std::time::Instant::now();
         debug!(
             "Configuring session: model={}; provider={:?}",
             session_configuration
@@ -1448,10 +1450,12 @@ impl Session {
             otel.name = "session_init.auth_mcp",
         ));
 
+        let join_started = std::time::Instant::now();
         // Join all independent futures.
         let (thread_persistence_result, state_db_ctx, (auth, mcp_projection)) =
             tokio::join!(thread_persistence_fut, state_db_fut, auth_and_mcp_fut);
 
+        let services_started = std::time::Instant::now();
         let (live_thread, mut live_thread_init, resume_context) = thread_persistence_result
             .map_err(|e| {
                 error!("failed to initialize thread persistence: {e:#}");
@@ -2430,6 +2434,7 @@ impl Session {
                 })?;
             }
 
+            let history_started = std::time::Instant::now();
             // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
             Box::pin(sess.record_initial_history(initial_history)).await;
             Box::pin(sess.record_inherited_items(inherited_items)).await?;
@@ -2439,6 +2444,7 @@ impl Session {
                     initial_auto_compact_window_ids,
                 );
             }
+            let finish_started = std::time::Instant::now();
             if matches!(&sess.fork_persistence, ForkPersistence::Referenced { .. }) {
                 // Keep the source reserved until the child's history reference is durable.
                 sess.try_ensure_rollout_materialized(PersistContext::Standard)
@@ -2450,6 +2456,18 @@ impl Session {
             }
             if let Some(sender) = history_ready {
                 let _ = sender.send(sess.clone_history().await);
+            }
+            if is_child {
+                // The persistence, state DB and auth/MCP futures overlap. Measure the join once.
+                tracing::trace!(
+                    name: "agent.spawn.session_init",
+                    child_thread_id = %thread_id,
+                    setup_ns = join_started.duration_since(init_started).as_nanos(),
+                    join_ns = services_started.duration_since(join_started).as_nanos(),
+                    services_ns = history_started.duration_since(services_started).as_nanos(),
+                    history_ns = finish_started.duration_since(history_started).as_nanos(),
+                    finish_ns = finish_started.elapsed().as_nanos(),
+                );
             }
             Ok(sess)
         })

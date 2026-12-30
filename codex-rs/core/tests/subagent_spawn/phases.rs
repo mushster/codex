@@ -33,16 +33,27 @@ impl<S: tracing::Subscriber> Layer<S> for Capture {
         let mut phases = Phases::default();
         event.record(&mut phases);
         let id = std::mem::take(&mut phases.thread);
-        let previous = EVENTS.lock().expect("phase lock").insert(id, phases);
-        assert!(previous.is_none(), "duplicate spawn measurements");
+        assert!(!id.is_empty());
+        let mut events = EVENTS.lock().expect("phase lock");
+        let entry = events.entry(id).or_default();
+        for (name, value) in phases.times {
+            assert!(
+                entry.times.insert(name, value).is_none(),
+                "duplicate {name}"
+            );
+        }
     }
 }
 
 pub(super) fn install() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        let filter =
-            tracing_subscriber::filter::filter_fn(|meta| meta.name() == "agent.spawn.phases");
+        let filter = tracing_subscriber::filter::filter_fn(|meta| {
+            matches!(
+                meta.name(),
+                "agent.spawn.phases" | "agent.spawn.session_init"
+            )
+        });
         tracing::subscriber::set_global_default(
             tracing_subscriber::registry().with(filter).with(Capture),
         )
@@ -66,10 +77,33 @@ pub(super) fn take(thread: &str, fork: &str) -> Result<Phases> {
         sum <= *times.get("total_ns").context("missing total")?,
         "overlapping phases"
     );
+    let mut init = 0;
+    for name in INIT_PHASES {
+        init += times.get(name).with_context(|| format!("missing {name}"))?;
+    }
+    ensure!(
+        init <= times["create_ns"],
+        "session init exceeds child creation"
+    );
     Ok(phases)
 }
 
+const INIT_PHASES: [&str; 5] = [
+    "setup_ns",
+    "join_ns",
+    "services_ns",
+    "history_ns",
+    "finish_ns",
+];
+
 impl Phases {
+    pub(super) fn creation_csv(&self) -> String {
+        let parts = INIT_PHASES.map(|name| self.times[name]);
+        let other = self.times["create_ns"] - parts.iter().sum::<u128>();
+        let [setup, join, services, history, finish] = parts;
+        format!("{setup},{join},{services},{history},{finish},{other}")
+    }
+
     pub(super) fn csv(&self) -> String {
         let t = &self.times;
         // A fresh child has no fork measurement. Leave it blank rather than reporting zero.
