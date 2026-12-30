@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -20,7 +21,7 @@ pub struct StreamingSseChunk {
 /// Minimal streaming SSE server for tests that need gated per-chunk delivery.
 pub struct StreamingSseServer {
     uri: String,
-    requests: Arc<TokioMutex<Vec<Vec<u8>>>>,
+    requests: Arc<TokioMutex<Vec<(Instant, Vec<u8>)>>>,
     request_notify: Arc<Notify>,
     shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
@@ -32,6 +33,16 @@ impl StreamingSseServer {
     }
 
     pub async fn requests(&self) -> Vec<Vec<u8>> {
+        self.requests
+            .lock()
+            .await
+            .iter()
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+
+    /// Monotonic arrival times after reading each entire request, before any response gate.
+    pub async fn timed_requests(&self) -> Vec<(Instant, Vec<u8>)> {
         self.requests.lock().await.clone()
     }
 
@@ -133,7 +144,7 @@ pub async fn start_streaming_sse_server(
                                     return;
                                 }
                             };
-                            requests.lock().await.push(body);
+                            requests.lock().await.push((Instant::now(), body));
                             request_notify.notify_one();
                             let Some((chunks, completion)) = take_next_stream(&state).await else {
                                 let _ = write_http_response(&mut stream, /*status*/ 500, "no responses queued", "text/plain").await;

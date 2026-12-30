@@ -1,0 +1,357 @@
+//! Local V2 fan-out through the real dispatcher, with scripted Responses API streams.
+//! Run from codex-rs with `cargo test -p codex-core --test subagent_spawn -- --ignored --nocapture`.
+//! Set SPAWN_REPEATS to change the number of measured rounds. Filter stdout for ^spawn, to
+//! extract per-child CSV. Each row uses the first dispatch in that batch as time zero.
+//! Dispatch precedes admission. Start and finish bracket the handler inside the gate.
+//! Request measures the arrival of the full child POST, including prompt serialization.
+//! Filter for ^summary, for nearest-rank batch percentiles in microseconds. Pending
+//! spans dispatch to finish, running spans start to finish. Both exclude the endpoint.
+
+#![allow(clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
+use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::ToolCallOutcome;
+use codex_extension_api::ToolDispatchInput;
+use codex_extension_api::ToolFinishInput;
+use codex_extension_api::ToolLifecycleContributor;
+use codex_extension_api::ToolLifecycleFuture;
+use codex_extension_api::ToolStartInput;
+use codex_features::Feature;
+use codex_protocol::openai_models::ToolMode;
+use codex_protocol::protocol::MultiAgentVersion;
+use codex_protocol::protocol::ThreadHistoryMode;
+use core_test_support::responses;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_streaming_sse_server;
+use core_test_support::test_codex::test_codex;
+use core_test_support::wait_for_successful_turn;
+use pretty_assertions::assert_eq;
+use serde_json::Value;
+use tokio::sync::oneshot;
+
+#[derive(Default)]
+struct Trace {
+    dispatched: Option<Instant>,
+    started: Option<Instant>,
+    finished: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Observer(Mutex<BTreeMap<String, Trace>>);
+
+impl ToolLifecycleContributor for Observer {
+    fn on_tool_dispatch(&self, input: ToolDispatchInput<'_>) {
+        if input.tool_name.name == "spawn_agent" {
+            let mut calls = self.0.lock().expect("trace lock");
+            let trace = calls.entry(input.call_id.to_owned()).or_default();
+            assert!(trace.dispatched.replace(Instant::now()).is_none());
+        }
+    }
+
+    fn on_tool_start<'a>(&'a self, input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
+        if input.tool_name.name == "spawn_agent" {
+            let mut calls = self.0.lock().expect("trace lock");
+            let trace = calls.get_mut(input.call_id).expect("dispatched call");
+            assert!(trace.started.replace(Instant::now()).is_none());
+        }
+        Box::pin(std::future::ready(()))
+    }
+
+    fn on_tool_finish<'a>(&'a self, input: ToolFinishInput<'a>) -> ToolLifecycleFuture<'a> {
+        if input.tool_name.name == "spawn_agent" {
+            assert!(matches!(
+                input.outcome,
+                ToolCallOutcome::Completed { success: true }
+            ));
+            let mut calls = self.0.lock().expect("trace lock");
+            let trace = calls.get_mut(input.call_id).expect("dispatched call");
+            assert!(trace.finished.replace(Instant::now()).is_none());
+        }
+        Box::pin(std::future::ready(()))
+    }
+}
+
+struct Sample {
+    id: String,
+    dispatch: Instant,
+    start: Instant,
+    end: Instant,
+    request: Instant,
+}
+
+async fn batch(count: usize, kb: usize, fork: &'static str) -> Result<Vec<Sample>> {
+    let mut events = vec![responses::ev_response_created("parent")];
+    for i in 0..count {
+        let name = format!("worker_{i}");
+        let args = serde_json::json!({
+            "task_name": name, "message": "Report ready.", "fork_turns": fork
+        });
+        events.push(responses::ev_function_call_with_namespace(
+            &name,
+            "collaboration",
+            "spawn_agent",
+            &args.to_string(),
+        ));
+    }
+    events.push(responses::ev_completed("parent"));
+    let mut streams = vec![vec![StreamingSseChunk {
+        gate: None,
+        body: responses::sse(events),
+    }]];
+
+    // Hold every child and the parent's next sample. A fast child must not finish,
+    // wake the parent or free capacity while its siblings are still starting.
+    let mut releases = Vec::new();
+    for i in 0..=count * 2 {
+        let gate = (i <= count).then(|| {
+            let (tx, rx) = oneshot::channel();
+            releases.push(tx);
+            rx
+        });
+        // Extra ungated replies cover parent follow-ups after the barrier.
+        streams.push(vec![StreamingSseChunk {
+            gate,
+            body: responses::sse(vec![
+                responses::ev_assistant_message(&format!("msg_{i}"), "Ready."),
+                responses::ev_completed(&format!("done_{i}")),
+            ]),
+        }]);
+    }
+    let (server, _) = start_streaming_sse_server(streams).await;
+    let observer = Arc::new(Observer::default());
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.tool_lifecycle_contributor(observer.clone());
+    let test = test_codex()
+        // The shared fixture defaults to legacy history. Match local Codex instead.
+        .with_history_mode(ThreadHistoryMode::Paginated)
+        .with_extensions(Arc::new(extensions.build()))
+        .with_model_info_override("test-gpt-5.1-codex", |model| {
+            model.multi_agent_version = Some(MultiAgentVersion::V2);
+            model.tool_mode = Some(ToolMode::Direct);
+            model.context_window = Some(500_000);
+            model.auto_compact_token_limit = Some(450_000);
+        })
+        .with_config(|config| {
+            config.multi_agent_v2.max_concurrent_threads_per_session = 9;
+            config.model_provider.include_internal_metadata = true;
+            config
+                .features
+                .enable(Feature::Collab)
+                .expect("enable collaboration");
+            config
+                .features
+                .enable(Feature::MultiAgentV2)
+                .expect("enable V2");
+            config
+                .features
+                .disable(Feature::WakeOnAgentMessages)
+                .expect("disable parent wakeups");
+            config
+                .features
+                .disable(Feature::EnableRequestCompression)
+                .expect("disable compression");
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    // Decimal kB of synthetic user context. Do not conflate bytes with billed tokens.
+    let prompt = format!("seed{}", " red".repeat(kb * 250 - 1));
+    test.start_text_turn(&prompt).await?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        server.wait_for_request_count(count + 2),
+    )
+    .await
+    .context("missing child or parent request at barrier")?;
+    let requests = server.timed_requests().await;
+    ensure!(requests.len() == count + 2);
+    let root = test.session_configured.thread_id.to_string();
+    let mut arrivals = BTreeMap::new();
+    let mut threads = BTreeSet::new();
+    for (at, bytes) in requests {
+        let body: Value = serde_json::from_slice(&bytes)?;
+        let meta = &body["client_metadata"];
+        let thread = meta["thread_id"].as_str().context("missing thread id")?;
+        let child = thread != root;
+        let items = body["input"].as_array().context("missing input")?;
+        let has_prompt = items
+            .iter()
+            .any(|item| item["content"][0]["text"] == prompt);
+        ensure!(
+            has_prompt == (!child || fork == "all"),
+            "wrong inherited context for child={child} fork={fork}"
+        );
+        if child {
+            ensure!(threads.insert(thread.to_owned()), "duplicate thread");
+            ensure!(meta["x-codex-parent-thread-id"] == root);
+            let id = items
+                .iter()
+                .find(|item| item["type"] == "agent_message")
+                .and_then(|item| item["recipient"].as_str())
+                .and_then(|path| path.strip_prefix("/root/"))
+                .context("missing child task path")?;
+            ensure!(
+                arrivals.insert(id.to_owned(), at).is_none(),
+                "duplicate child"
+            );
+        }
+    }
+    for release in releases {
+        release.send(()).expect("response still gated");
+    }
+    wait_for_successful_turn(&test.codex).await;
+    for _ in 0..count {
+        let child = test.thread_manager.get_thread(created.try_recv()?).await?;
+        wait_for_successful_turn(&child).await;
+    }
+    let report = test
+        .thread_manager
+        .shutdown_all_threads_bounded(Duration::from_secs(10))
+        .await;
+    server.shutdown().await;
+    ensure!(report.submit_failed.is_empty() && report.timed_out.is_empty());
+    let calls = std::mem::take(&mut *observer.0.lock().expect("trace lock"));
+    ensure!(calls.len() == count && arrivals.len() == count);
+    calls
+        .into_iter()
+        .map(|(id, trace)| {
+            let sample = Sample {
+                request: arrivals.remove(&id).context("missing child request")?,
+                id,
+                dispatch: trace.dispatched.context("missing dispatch")?,
+                start: trace.started.context("missing start")?,
+                end: trace.finished.context("missing finish")?,
+            };
+            ensure!(sample.dispatch <= sample.start && sample.start < sample.end);
+            ensure!(sample.start <= sample.request);
+            Ok(sample)
+        })
+        .collect()
+}
+
+fn peak(samples: &[Sample], from: impl Fn(&Sample) -> Instant) -> usize {
+    samples
+        .iter()
+        .map(|s| {
+            let t = from(s);
+            samples
+                .iter()
+                .filter(|other| from(other) <= t && t < other.end)
+                .count()
+        })
+        .max()
+        .expect("nonempty batch")
+}
+
+#[test]
+fn distinguishes_queued_and_overlapping_calls() {
+    let zero = Instant::now();
+    let at = |t| zero + Duration::from_millis(t);
+    let call = |start, end| Sample {
+        id: String::new(),
+        dispatch: zero,
+        start: at(start),
+        end: at(end),
+        request: at(end),
+    };
+    let samples = [call(0, 2), call(2, 4), call(3, 5)];
+    assert_eq!(peak(&samples, |s| s.dispatch), 3);
+    assert_eq!(peak(&samples, |s| s.start), 2);
+    assert_eq!(peak(&samples[..2], |s| s.start), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verify_spawn_trace() -> Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    for fork in ["none", "all"] {
+        batch(2, 4, fork).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "local latency benchmark"]
+async fn spawn_scaling() -> Result<()> {
+    let repeats = std::env::var("SPAWN_REPEATS")
+        .unwrap_or_else(|_| "30".into())
+        .parse::<usize>()?;
+    ensure!(repeats > 0);
+    let mut cases = Vec::new();
+    for count in [1, 2, 4, 8] {
+        for kb in [4, 40, 200, 400] {
+            for fork in ["none", "all"] {
+                cases.push((count, kb, fork));
+            }
+        }
+    }
+    println!(
+        "spawn,round,children,kb,fork,worker,dispatch_us,start_us,finish_us,request_us,pending_peak,handler_peak"
+    );
+    let mut results = BTreeMap::new();
+    for round in 0..=repeats {
+        // Interleave configurations and rotate their order. Discard one complete warm-up.
+        for i in 0..cases.len() {
+            let (count, kb, fork) = cases[(i * 13 + round * 7) % cases.len()];
+            let samples = batch(count, kb, fork)
+                .await
+                .with_context(|| format!("round={round} children={count} kb={kb} fork={fork}"))?;
+            if round == 0 {
+                continue;
+            }
+            let zero = samples
+                .iter()
+                .map(|s| s.dispatch)
+                .min()
+                .expect("nonempty batch");
+            let us = |t: Instant| t.duration_since(zero).as_micros();
+            let pending = peak(&samples, |s| s.dispatch);
+            let handlers = peak(&samples, |s| s.start);
+            for s in &samples {
+                println!(
+                    "spawn,{round},{count},{kb},{fork},{},{},{},{},{},{pending},{handlers}",
+                    s.id,
+                    us(s.dispatch),
+                    us(s.start),
+                    us(s.end),
+                    us(s.request)
+                );
+            }
+            let (requests, finishes, queued, overlap) = results
+                .entry((count, kb, fork))
+                .or_insert_with(|| (Vec::new(), Vec::new(), 0, 0));
+            let last = |time: fn(&Sample) -> Instant| {
+                us(samples.iter().map(time).max().expect("nonempty batch"))
+            };
+            requests.push(last(|s| s.request));
+            finishes.push(last(|s| s.end));
+            *queued += usize::from(pending > 1);
+            *overlap += usize::from(handlers > 1);
+        }
+    }
+    println!(
+        "summary,children,kb,fork,last_request_p50_us,last_request_p95_us,last_finish_p50_us,last_finish_p95_us,batches_pending_together,batches_running_together"
+    );
+    for ((count, kb, fork), (mut requests, mut finishes, queued, overlap)) in results {
+        requests.sort_unstable();
+        finishes.sort_unstable();
+        let quantile = |times: &[u128], p: usize| times[(repeats * p).div_ceil(100) - 1];
+        println!(
+            "summary,{count},{kb},{fork},{},{},{},{},{queued},{overlap}",
+            quantile(&requests, 50),
+            quantile(&requests, 95),
+            quantile(&finishes, 50),
+            quantile(&finishes, 95)
+        );
+    }
+    Ok(())
+}
