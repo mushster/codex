@@ -33,6 +33,8 @@ async fn runtime_with_writers(
     let codex_home = unique_temp_dir();
     let mut config = crate::SqliteConfig::new_for_testing(codex_home.as_path().abs());
     config.set_spawn_write_limit(limit);
+    config.probe_empty_attachments = true;
+    config.admit_attachment_writes = limit.is_some();
     let runtime = StateRuntime::init(config, "test-provider".to_string()).await?;
     let mut thread_ids = Vec::with_capacity(count);
     for _ in 0..count {
@@ -51,7 +53,7 @@ async fn runtime_with_writers(
 
 #[tokio::test]
 async fn empty_copy_uses_one_committed_snapshot_without_waiting_for_a_writer() -> Result<()> {
-    let (runtime, _home, threads) = runtime_with_writers(3, std::num::NonZeroU16::new(1)).await?;
+    let (runtime, _home, threads) = runtime_with_writers(3, None).await?;
     let source = threads[0];
     let missing = ThreadId::new();
     let error = runtime

@@ -43,6 +43,43 @@ impl SqlitePoolWriteExt for SqlitePool {
     }
 }
 
+impl SqliteConfig {
+    async fn spawn_permit(&self) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, sqlx::Error> {
+        match &self.spawn_writers {
+            Some(gate) => Ok(Some(
+                gate.acquire().await.map_err(|_| sqlx::Error::PoolClosed)?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Acquire before polling the pool. Only retry BEGIN, dropping the permit
+    /// before backoff. The caller retains the successful permit through commit.
+    pub(crate) async fn begin_attachment_copy(
+        &self,
+        pool: &SqlitePool,
+    ) -> Result<
+        (
+            Transaction<'static, Sqlite>,
+            Option<tokio::sync::SemaphorePermit<'_>>,
+        ),
+        sqlx::Error,
+    > {
+        if !self.admit_attachment_writes {
+            return Ok((pool.begin_immediate().await?, None));
+        }
+        retry_when(
+            || async {
+                let permit = self.spawn_permit().await?;
+                let tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                Ok((tx, permit))
+            },
+            |error| is_busy(error),
+        )
+        .await
+    }
+}
+
 /// Queue before polling SQLx so a waiting writer holds neither a pooled
 /// connection nor a SQLite lock. Each busy retry acquires a fresh permit.
 async fn spawn_attempt<T>(
@@ -52,10 +89,7 @@ async fn spawn_attempt<T>(
     write: impl Future<Output = Result<T, sqlx::Error>>,
 ) -> Result<T, sqlx::Error> {
     let queued = Instant::now();
-    let permit = match &config.spawn_writers {
-        Some(gate) => Some(gate.acquire().await.map_err(|_| sqlx::Error::PoolClosed)?),
-        None => None,
-    };
+    let permit = config.spawn_permit().await?;
     let admitted = Instant::now();
     let result = write.await;
     let finished = Instant::now();

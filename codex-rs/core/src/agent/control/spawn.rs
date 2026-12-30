@@ -90,7 +90,11 @@ pub(in crate::agent) async fn fresh_child_history_and_tools(
     version: MultiAgentVersion,
 ) -> (Option<ThreadHistoryMode>, Vec<DynamicToolSpec>) {
     let history_mode = matches!(
-        parent.session.history_mode().await,
+        if config.spawn_optimizations.direct_history_mode {
+            parent.session.history_mode().await
+        } else {
+            parent.config_snapshot().await.history_mode
+        },
         ThreadHistoryMode::Paginated
     )
     .then_some(ThreadHistoryMode::Paginated);

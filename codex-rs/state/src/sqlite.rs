@@ -199,6 +199,12 @@ pub struct SqliteConfig {
     enforce_delete_on_nfs: bool,
     quick_check_manager: SqliteQuickCheckManager,
     spawn_writers: Option<Arc<tokio::sync::Semaphore>>,
+    /// Avoid redundant link attempts even when writer admission is unrestricted.
+    pub check_spawn_edges: bool,
+    /// Check for an empty copy before reserving a writer.
+    pub probe_empty_attachments: bool,
+    /// Include transactional copies in the spawn writer queue.
+    pub admit_attachment_writes: bool,
 }
 
 // Directory locks, cached filesystem information, and validation history are operational state,
@@ -238,6 +244,9 @@ impl SqliteConfig {
             enforce_delete_on_nfs,
             quick_check_manager: SqliteQuickCheckManager::new(),
             spawn_writers: None,
+            check_spawn_edges: false,
+            probe_empty_attachments: false,
+            admit_attachment_writes: false,
         }
     }
 
@@ -253,10 +262,6 @@ impl SqliteConfig {
     pub fn set_spawn_write_limit(&mut self, limit: Option<std::num::NonZeroU16>) {
         self.spawn_writers =
             limit.map(|n| Arc::new(tokio::sync::Semaphore::new(usize::from(n.get()))));
-    }
-
-    pub(crate) fn limits_spawn_writes(&self) -> bool {
-        self.spawn_writers.is_some()
     }
 
     pub fn new_for_testing(sqlite_home: AbsolutePathBuf) -> Self {

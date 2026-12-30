@@ -6584,6 +6584,7 @@ impl Session {
         if let Some(world_state_item) = world_state_item {
             let world = RolloutItem::WorldState(world_state_item);
             if !only_world_state_changed
+                && turn_context.config.spawn_optimizations.batch_checkpoints
                 && matches!(turn_context.history_mode, ThreadHistoryMode::Paginated)
                 && matches!(
                     turn_context.session_source,

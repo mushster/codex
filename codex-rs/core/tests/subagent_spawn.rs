@@ -24,6 +24,10 @@
 //! Set SPAWN_ATTACHMENTS=0 or a positive row count to benchmark parallel full forks
 //! with 128 synthetic history items. ^attachments, splits copy time within creation
 //! into the read probe, pool + BEGIN IMMEDIATE wait and transaction through commit.
+//! SPAWN_ABLATE disables comma-separated optimizations with SPAWN_ATTACHMENTS.
+//! dispatch, mode, reads, flush, replay, edge, checkpoint, empty. The writer
+//! limit is independent. SPAWN_ADMIT_ATTACHMENTS=1 queues transactional copies
+//! behind the same writer limit. These switches are only read by this test.
 //! SPAWN_WINDOW limits parallel spawn handlers in the benchmark observer only.
 //! Admission is FIFO at the start callback. Permits return at handler completion,
 //! before the child model responds. Queue delay is included in the batch time.
@@ -193,6 +197,53 @@ async fn gated_server(
     (server, releases)
 }
 
+#[derive(Clone, Default)]
+struct MixedHistory {
+    attachments: usize,
+    disabled: BTreeSet<String>,
+    admit_attachments: bool,
+}
+
+impl MixedHistory {
+    fn from_env() -> Result<Option<Self>> {
+        let disabled = std::env::var("SPAWN_ABLATE").unwrap_or_default();
+        let admission = std::env::var("SPAWN_ADMIT_ATTACHMENTS").unwrap_or_else(|_| "0".into());
+        ensure!(matches!(admission.as_str(), "0" | "1"));
+        let Ok(value) = std::env::var("SPAWN_ATTACHMENTS") else {
+            ensure!(
+                disabled.is_empty() && admission == "0",
+                "ablations require SPAWN_ATTACHMENTS"
+            );
+            return Ok(None);
+        };
+        let attachments = value.parse()?;
+        ensure!(attachments <= 100);
+        let mut options = Self {
+            attachments,
+            admit_attachments: admission == "1",
+            ..Default::default()
+        };
+        for key in disabled.split_terminator(',') {
+            ensure!(
+                matches!(
+                    key,
+                    "dispatch"
+                        | "mode"
+                        | "reads"
+                        | "flush"
+                        | "replay"
+                        | "edge"
+                        | "checkpoint"
+                        | "empty"
+                ),
+                "unknown SPAWN_ABLATE option {key}"
+            );
+            options.disabled.insert(key.to_owned());
+        }
+        Ok(Some(options))
+    }
+}
+
 fn fixture(parallel: bool) -> TestCodexBuilder {
     test_codex()
         // The shared fixture defaults to legacy history. Match local Codex instead.
@@ -205,6 +256,8 @@ fn fixture(parallel: bool) -> TestCodexBuilder {
         })
         .with_config(move |config| {
             if parallel {
+                config.sqlite.check_spawn_edges = true;
+                config.sqlite.probe_empty_attachments = true;
                 let limit = std::env::var("SPAWN_SQLITE_WRITERS")
                     .unwrap_or_else(|_| "1".into())
                     .parse::<u16>()
@@ -274,7 +327,7 @@ async fn batch(
     parallel: bool,
     window: Option<usize>,
     verify_checkpoint: bool,
-    attachments: Option<usize>,
+    scenario: Option<&MixedHistory>,
 ) -> Result<Vec<Sample>> {
     phases::install();
     let (server, releases) = gated_server(
@@ -289,11 +342,25 @@ async fn batch(
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.tool_lifecycle_contributor(observer.clone());
     let mut builder = fixture(parallel);
-    if attachments.is_some() {
-        builder = builder.with_model_info_override("test-gpt-5.1-codex", |model| {
-            model.context_window = Some(2_000_000);
-            model.auto_compact_token_limit = Some(1_800_000);
-        });
+    let attachments = scenario.map(|s| s.attachments);
+    if let Some(options) = scenario.cloned() {
+        builder = builder
+            .with_config(move |config| {
+                let opts = &mut config.spawn_optimizations;
+                opts.parallel_dispatch = !options.disabled.contains("dispatch");
+                opts.direct_history_mode = !options.disabled.contains("mode");
+                opts.share_reads = !options.disabled.contains("reads");
+                opts.share_flushes = !options.disabled.contains("flush");
+                opts.lightweight_replay = !options.disabled.contains("replay");
+                opts.batch_checkpoints = !options.disabled.contains("checkpoint");
+                config.sqlite.check_spawn_edges = !options.disabled.contains("edge");
+                config.sqlite.probe_empty_attachments = !options.disabled.contains("empty");
+                config.sqlite.admit_attachment_writes = options.admit_attachments;
+            })
+            .with_model_info_override("test-gpt-5.1-codex", |model| {
+                model.context_window = Some(2_000_000);
+                model.auto_compact_token_limit = Some(1_800_000);
+            });
     }
     let test = builder
         .with_extensions(Arc::new(extensions.build()))
@@ -454,7 +521,7 @@ async fn batch(
             let (request, thread) = arrivals.remove(&id).context("missing child request")?;
             let sample = Sample {
                 request,
-                phases: phases::take(&thread, fork, parallel, request)?,
+                phases: phases::take(&thread, fork, parallel, request, scenario)?,
                 id,
                 dispatch: trace.dispatched.context("missing dispatch")?,
                 start: trace.started.context("missing start")?,
@@ -532,7 +599,10 @@ async fn verify_spawn_trace() -> Result<()> {
             true,
             None,
             /*verify_checkpoint*/ true,
-            Some(n),
+            Some(&MixedHistory {
+                attachments: n,
+                ..Default::default()
+            }),
         )
         .await?;
         for sample in samples {
@@ -571,11 +641,8 @@ async fn run_scaling() -> Result<()> {
     if let Some(limit) = window {
         ensure!((1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit));
     }
-    let attachments = std::env::var("SPAWN_ATTACHMENTS")
-        .ok()
-        .map(|s| s.parse::<usize>())
-        .transpose()?;
-    ensure!(attachments.is_none_or(|n| n <= 100));
+    let scenario = MixedHistory::from_env()?;
+    let attachments = scenario.as_ref().map(|s| s.attachments);
     let mut cases = Vec::new();
     for count in [1, 2, 4, 8] {
         if attachments.is_some() {
@@ -627,7 +694,7 @@ async fn run_scaling() -> Result<()> {
                 parallel,
                 if parallel { window } else { None },
                 /*verify_checkpoint*/ false,
-                attachments,
+                scenario.as_ref(),
             )
             .await
             .with_context(|| {
@@ -642,9 +709,14 @@ async fn run_scaling() -> Result<()> {
                 .min()
                 .expect("nonempty batch");
             let ns = |t: Instant| t.duration_since(zero).as_nanos();
+            let parallel = parallel
+                && !scenario
+                    .as_ref()
+                    .is_some_and(|s| s.disabled.contains("dispatch"));
             let pending = peak(&samples, |s| s.dispatch);
             let handlers = peak(&samples, |s| s.start);
             ensure!(window.is_none_or(|limit| handlers <= limit));
+            ensure!(parallel || handlers == 1);
             for s in &samples {
                 if let Some(n) = attachments {
                     println!(

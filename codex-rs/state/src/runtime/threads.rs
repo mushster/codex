@@ -1066,7 +1066,7 @@ ON CONFLICT(id) DO UPDATE SET
             metadata.thread_source.as_ref(),
             Some(codex_protocol::protocol::ThreadSource::Subagent)
         );
-        let check_edge = spawn && self.sqlite.limits_spawn_writes();
+        let check_edge = spawn && self.sqlite.check_spawn_edges;
         let query = sqlx::query(if check_edge {
             // Inspect the edge in this statement's write snapshot. Deletion
             // or repair may change it between two consecutive metadata patches.
@@ -4146,7 +4146,7 @@ mod tests {
 
         let home = tempfile::tempdir()?;
         let mut config = SqliteConfig::new_for_testing(home.path().abs());
-        config.set_spawn_write_limit(Some(std::num::NonZeroU16::MIN));
+        config.check_spawn_edges = true;
         let runtime = StateRuntime::init(config, "test-provider".into()).await?;
         let parent = ThreadId::new();
         let child = ThreadId::new();

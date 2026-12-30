@@ -1520,6 +1520,14 @@ impl Session {
                 &session_configuration.model_info_overrides,
             )
             .await;
+        let build_mode = match build_mode {
+            TurnContextBuildMode::SubagentReplay
+                if !per_turn_config.spawn_optimizations.lightweight_replay =>
+            {
+                TurnContextBuildMode::Full
+            }
+            mode => mode,
+        };
         let publish_model = matches!(
             build_mode,
             TurnContextBuildMode::Full | TurnContextBuildMode::SubagentReplay

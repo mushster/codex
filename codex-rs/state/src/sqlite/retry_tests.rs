@@ -267,6 +267,35 @@ async fn queue_delete_survives_received_busy_and_preserves_other_messages() -> a
 }
 
 #[tokio::test]
+async fn attachment_copy_queues_before_borrowing_a_connection() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut sqlite = SqliteConfig::new_for_testing(home.path().abs());
+    sqlite.set_spawn_write_limit(Some(std::num::NonZeroU16::MIN));
+    sqlite.admit_attachment_writes = true;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    let gate = sqlite.spawn_writers.as_ref().context("missing gate")?;
+    let held = gate.acquire().await?;
+    let mut queued = Box::pin(sqlite.begin_attachment_copy(&pool));
+    tokio::select! {
+        biased;
+        _ = &mut queued => panic!("copy bypassed the gate"),
+        _ = std::future::ready(()) => {}
+    }
+    let reader = tokio::time::timeout(Duration::from_secs(2), pool.acquire()).await??;
+    drop(reader);
+    drop(held);
+    let (tx, permit) = queued.await?;
+    assert_eq!(gate.available_permits(), 0);
+    tx.commit().await?;
+    drop(permit);
+    assert_eq!(gate.available_permits(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn queued_spawn_write_leaves_the_only_connection_available_for_reads() -> anyhow::Result<()> {
     use super::SqliteWriteQueryExt;
 

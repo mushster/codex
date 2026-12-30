@@ -1956,6 +1956,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                 NativeReview::Disabled
             };
             let parallel_spawn = can_spawn_v2
+                && turn_context.config.spawn_optimizations.parallel_dispatch
                 && turn_context.multi_agent_version == MultiAgentVersion::V2
                 && turn_context
                     .config
