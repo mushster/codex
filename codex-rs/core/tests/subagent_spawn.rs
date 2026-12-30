@@ -11,11 +11,15 @@
 //! Filter for ^creation, for the breakdown of create_ns. The join includes persistence,
 //! state DB and auth/MCP startup. The remainder covers work outside session initialization.
 //! snapshot_reused is 1 for a validated sibling read, 0 for a load, and blank when disabled.
+//! flush_reused marks a sibling barrier covering this fork (blank when disabled).
 //! ^schedule, splits controller wall time into polling, wake-to-poll delay and remaining
 //! off-poll time (including waits on nested tasks). Edge is part of durability and parent
 //! flush/read are part of fork. The probe starts at first poll. Set SPAWN_EIGHT_ONLY=1
 //! for parallel eight-child cases, SPAWN_WORKERS to vary Tokio workers (default four)
 //! or SPAWN_EVENT_INTERVAL to change how often workers check I/O and timers.
+//! SPAWN_WINDOW limits parallel spawn handlers in the benchmark observer only.
+//! Admission is FIFO at the start callback. Permits return at handler completion,
+//! before the child model responds. Queue delay is included in the batch time.
 //! Filter for ^summary, for nearest-rank batch percentiles in microseconds. Pending
 //! spans dispatch to finish, running spans start to finish. Both exclude the endpoint.
 
@@ -63,27 +67,39 @@ struct Trace {
     dispatched: Option<Instant>,
     started: Option<Instant>,
     finished: Option<Instant>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[derive(Default)]
-struct Observer(Mutex<BTreeMap<String, Trace>>);
+struct Observer {
+    calls: Mutex<BTreeMap<String, Trace>>,
+    window: Option<Arc<tokio::sync::Semaphore>>,
+}
 
 impl ToolLifecycleContributor for Observer {
     fn on_tool_dispatch(&self, input: ToolDispatchInput<'_>) {
         if input.tool_name.name == "spawn_agent" {
-            let mut calls = self.0.lock().expect("trace lock");
+            let mut calls = self.calls.lock().expect("trace lock");
             let trace = calls.entry(input.call_id.to_owned()).or_default();
             assert!(trace.dispatched.replace(Instant::now()).is_none());
         }
     }
 
     fn on_tool_start<'a>(&'a self, input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
-        if input.tool_name.name == "spawn_agent" {
-            let mut calls = self.0.lock().expect("trace lock");
-            let trace = calls.get_mut(input.call_id).expect("dispatched call");
-            assert!(trace.started.replace(Instant::now()).is_none());
+        if input.tool_name.name != "spawn_agent" {
+            return Box::pin(std::future::ready(()));
         }
-        Box::pin(std::future::ready(()))
+        let call_id = input.call_id;
+        Box::pin(async move {
+            let permit = match &self.window {
+                Some(pool) => Some(Arc::clone(pool).acquire_owned().await.expect("open window")),
+                None => None,
+            };
+            let mut calls = self.calls.lock().expect("trace lock");
+            let trace = calls.get_mut(call_id).expect("dispatched call");
+            trace.permit = permit;
+            assert!(trace.started.replace(Instant::now()).is_none());
+        })
     }
 
     fn on_tool_finish<'a>(&'a self, input: ToolFinishInput<'a>) -> ToolLifecycleFuture<'a> {
@@ -92,9 +108,10 @@ impl ToolLifecycleContributor for Observer {
                 input.outcome,
                 ToolCallOutcome::Completed { success: true }
             ));
-            let mut calls = self.0.lock().expect("trace lock");
+            let mut calls = self.calls.lock().expect("trace lock");
             let trace = calls.get_mut(input.call_id).expect("dispatched call");
             assert!(trace.finished.replace(Instant::now()).is_none());
+            drop(trace.permit.take());
         }
         Box::pin(std::future::ready(()))
     }
@@ -206,14 +223,23 @@ fn fixture(parallel: bool) -> TestCodexBuilder {
         })
 }
 
-async fn batch(count: usize, kb: usize, fork: &'static str, parallel: bool) -> Result<Vec<Sample>> {
+async fn batch(
+    count: usize,
+    kb: usize,
+    fork: &'static str,
+    parallel: bool,
+    window: Option<usize>,
+) -> Result<Vec<Sample>> {
     phases::install();
     let (server, releases) = gated_server(
         count,
         parent_response(calls(count, fork, false, |_| "Report ready.".to_string())),
     )
     .await;
-    let observer = Arc::new(Observer::default());
+    let observer = Arc::new(Observer {
+        window: window.map(|limit| Arc::new(tokio::sync::Semaphore::new(limit))),
+        ..Default::default()
+    });
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.tool_lifecycle_contributor(observer.clone());
     let test = fixture(parallel)
@@ -298,7 +324,7 @@ async fn batch(count: usize, kb: usize, fork: &'static str, parallel: bool) -> R
         .await;
     server.shutdown().await;
     ensure!(report.submit_failed.is_empty() && report.timed_out.is_empty());
-    let calls = std::mem::take(&mut *observer.0.lock().expect("trace lock"));
+    let calls = std::mem::take(&mut *observer.calls.lock().expect("trace lock"));
     ensure!(calls.len() == count && arrivals.len() == count);
     calls
         .into_iter()
@@ -355,9 +381,11 @@ fn distinguishes_queued_and_overlapping_calls() {
 async fn verify_spawn_trace() -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     for fork in ["none", "all"] {
-        let serial = batch(2, 4, fork, false).await?;
+        let serial = batch(2, 4, fork, false, None).await?;
         assert_eq!(peak(&serial, |s| s.start), 1);
-        batch(4, 4, fork, true).await?;
+        batch(4, 4, fork, true, None).await?;
+        let limited = batch(4, 4, fork, true, Some(2)).await?;
+        assert!(peak(&limited, |s| s.start) <= 2);
     }
     Ok(())
 }
@@ -384,6 +412,13 @@ async fn run_scaling() -> Result<()> {
         .unwrap_or_else(|_| "30".into())
         .parse::<usize>()?;
     ensure!(repeats > 0);
+    let window = std::env::var("SPAWN_WINDOW")
+        .ok()
+        .map(|s| s.parse::<usize>())
+        .transpose()?;
+    if let Some(limit) = window {
+        ensure!((1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit));
+    }
     let mut cases = Vec::new();
     for count in [1, 2, 4, 8] {
         for kb in [4, 40, 200, 400] {
@@ -398,7 +433,7 @@ async fn run_scaling() -> Result<()> {
         cases.retain(|(count, _, _, parallel)| *count == 8 && *parallel);
     }
     println!(
-        "schedule,round,children,kb,fork,worker,parallel,polls,busy_ns,ready_ns,parked_ns,longest_ready_ns,edge_ns,flush_ns,read_ns"
+        "schedule,round,children,kb,fork,worker,parallel,polls,busy_ns,ready_ns,parked_ns,longest_ready_ns,edge_ns,flush_ns,read_ns,flush_reused"
     );
     println!(
         "spawn,round,children,kb,fork,worker,dispatch_ns,start_ns,finish_ns,request_ns,pending_peak,handler_peak,parallel"
@@ -414,7 +449,15 @@ async fn run_scaling() -> Result<()> {
         // Interleave configurations and rotate their order. Discard one complete warm-up.
         for i in 0..cases.len() {
             let (count, kb, fork, parallel) = cases[(i * 13 + round * 7) % cases.len()];
-            let samples = batch(count, kb, fork, parallel).await.with_context(|| {
+            let samples = batch(
+                count,
+                kb,
+                fork,
+                parallel,
+                if parallel { window } else { None },
+            )
+            .await
+            .with_context(|| {
                 format!("round={round} children={count} kb={kb} fork={fork} parallel={parallel}")
             })?;
             if round == 0 {
@@ -428,6 +471,7 @@ async fn run_scaling() -> Result<()> {
             let ns = |t: Instant| t.duration_since(zero).as_nanos();
             let pending = peak(&samples, |s| s.dispatch);
             let handlers = peak(&samples, |s| s.start);
+            ensure!(window.is_none_or(|limit| handlers <= limit));
             for s in &samples {
                 println!(
                     "spawn,{round},{count},{kb},{fork},{},{},{},{},{},{pending},{handlers},{parallel}",
