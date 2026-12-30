@@ -5,6 +5,10 @@
 use std::error::Error as StdError;
 use std::future::Future;
 use std::time::Duration;
+use std::time::Instant;
+
+use super::SqliteConfig;
+use codex_protocol::ThreadId;
 
 use sqlx::Execute;
 use sqlx::Executor;
@@ -39,6 +43,34 @@ impl SqlitePoolWriteExt for SqlitePool {
     }
 }
 
+/// Queue before polling SQLx so a waiting writer holds neither a pooled
+/// connection nor a SQLite lock. Each busy retry acquires a fresh permit.
+async fn spawn_attempt<T>(
+    config: &SqliteConfig,
+    thread: ThreadId,
+    operation: &'static str,
+    write: impl Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, sqlx::Error> {
+    let queued = Instant::now();
+    let permit = match &config.spawn_writers {
+        Some(gate) => Some(gate.acquire().await.map_err(|_| sqlx::Error::PoolClosed)?),
+        None => None,
+    };
+    let admitted = Instant::now();
+    let result = write.await;
+    let finished = Instant::now();
+    drop(permit);
+    tracing::trace!(
+        name: "agent.spawn.sqlite",
+        child_thread_id = %thread,
+        operation,
+        queue_ns = admitted.duration_since(queued).as_nanos(),
+        write_ns = finished.duration_since(admitted).as_nanos(),
+        failed = u128::from(result.is_err()),
+    );
+    result
+}
+
 /// Safe retry boundaries for single prepared SQLite writes, including RETURNING.
 /// Implementations decode their row before committing, just as SQLx does in an
 /// explicit transaction. Never use this for multiple statements or existing
@@ -50,8 +82,19 @@ pub(crate) trait SqliteWriteQueryExt<'q>: Execute<'q, Sqlite> + 'q {
 
     /// Retry a standalone autocommit write with exactly the same bound inputs.
     fn execute_with_busy_retry<'e>(
+        self,
+        pool: &'e SqlitePool,
+    ) -> impl Future<Output = Result<SqliteQueryResult, sqlx::Error>> + Send + 'e
+    where
+        'q: 'e,
+    {
+        self.execute_with_admission(pool, None)
+    }
+
+    fn execute_with_admission<'e>(
         mut self,
         pool: &'e SqlitePool,
+        spawn: Option<(&'e SqliteConfig, ThreadId, &'static str)>,
     ) -> impl Future<Output = Result<SqliteQueryResult, sqlx::Error>> + Send + 'e
     where
         'q: 'e,
@@ -65,9 +108,15 @@ pub(crate) trait SqliteWriteQueryExt<'q>: Execute<'q, Sqlite> + 'q {
             let sql = self.sql();
             retry_when(
                 || {
-                    sqlx::query_with(sql.clone(), arguments.clone())
-                        .persistent(persistent)
-                        .execute(pool)
+                    let query =
+                        sqlx::query_with(sql.clone(), arguments.clone()).persistent(persistent);
+                    async move {
+                        let write = query.execute(pool);
+                        match spawn {
+                            Some((config, id, op)) => spawn_attempt(config, id, op, write).await,
+                            None => write.await,
+                        }
+                    }
                 },
                 |error| is_busy(error),
             )

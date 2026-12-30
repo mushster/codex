@@ -172,7 +172,10 @@ ON CONFLICT(child_thread_id) DO UPDATE SET
         .bind(parent_thread_id.to_string())
         .bind(child_thread_id.to_string())
         .bind(status.as_ref())
-        .execute_with_busy_retry(self.pool.as_ref())
+        .execute_with_admission(
+            self.pool.as_ref(),
+            Some((&self.sqlite, child_thread_id, "edge")),
+        )
         .await?;
         Ok(())
     }
@@ -327,7 +330,10 @@ ON CONFLICT(child_thread_id) DO NOTHING
         .bind(parent_thread_id.to_string())
         .bind(child_thread_id.to_string())
         .bind(crate::DirectionalThreadSpawnEdgeStatus::Open.as_ref())
-        .execute_with_busy_retry(self.pool.as_ref())
+        .execute_with_admission(
+            self.pool.as_ref(),
+            Some((&self.sqlite, child_thread_id, "link")),
+        )
         .await?;
         Ok(())
     }
@@ -687,7 +693,8 @@ ON CONFLICT(id) DO NOTHING
         .bind(metadata.project_id.as_deref())
         .bind(metadata.daybreak_enabled)
         .bind(metadata.attached_thread_parent_id.map(|id| id.to_string()))
-        .execute_with_busy_retry(self.pool.as_ref())
+        .execute_with_admission(self.pool.as_ref(), matches!(metadata.thread_source.as_ref(), Some(codex_protocol::protocol::ThreadSource::Subagent))
+            .then_some((&self.sqlite, metadata.id, "metadata")))
         .await?;
         self.insert_thread_spawn_edge_from_source_if_absent(metadata.id, metadata.source.as_str())
             .await?;
@@ -1109,7 +1116,8 @@ ON CONFLICT(id) DO UPDATE SET
         .bind(recency_at.map(datetime_to_epoch_millis))
         .bind(recency_at.map(datetime_to_epoch_millis))
         .bind(memory_mode)
-        .execute_with_busy_retry(self.pool.as_ref())
+        .execute_with_admission(self.pool.as_ref(), matches!(metadata.thread_source.as_ref(), Some(codex_protocol::protocol::ThreadSource::Subagent))
+            .then_some((&self.sqlite, metadata.id, "metadata")))
         .await?;
         self.insert_thread_spawn_edge_from_source_if_absent(metadata.id, metadata.source.as_str())
             .await?;

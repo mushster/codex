@@ -137,11 +137,13 @@ pub(super) async fn apply_projection(
     // Write the projected rows and advance the JSONL offset and ordinal in one transaction. If
     // SQLite fails, it stays behind the durable rollout instead of claiming data it did not
     // materialize.
+    let queued = std::time::Instant::now();
     let _writer = store
         .thread_history_writer
         .acquire()
         .await
         .map_err(thread_history_error)?;
+    let admitted = std::time::Instant::now();
     let subscriber =
         if let Some(sender) = store.turn_changes.get().filter(|_| rollout_path.is_some()) {
             let coordination = store.live_writer_locks.coordination(thread_id).await;
@@ -325,6 +327,13 @@ ON CONFLICT(thread_id) DO UPDATE SET
     .await
     .map_err(thread_history_error)?;
     transaction.commit().await.map_err(thread_history_error)?;
+    tracing::trace!(
+        name: "agent.spawn.sqlite",
+        child_thread_id = %rollout,
+        operation = "history",
+        queue_ns = admitted.duration_since(queued).as_nanos(),
+        write_ns = admitted.elapsed().as_nanos(),
+    );
     if let Some((sender, coordination)) = subscriber {
         if !verified || verified_end != next_offset {
             coordination

@@ -265,3 +265,96 @@ async fn queue_delete_survives_received_busy_and_preserves_other_messages() -> a
     pool.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn queued_spawn_write_leaves_the_only_connection_available_for_reads() -> anyhow::Result<()> {
+    use super::SqliteWriteQueryExt;
+
+    let home = tempfile::tempdir()?;
+    let mut sqlite = SqliteConfig::new_for_testing(home.path().abs());
+    sqlite.set_spawn_write_limit(Some(std::num::NonZeroU16::MIN));
+    let sibling = sqlite.clone();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::query("CREATE TABLE writes (id INTEGER PRIMARY KEY)")
+        .execute(&pool)
+        .await?;
+    let id = ThreadId::new();
+    let mut active = Box::pin(super::spawn_attempt::<()>(
+        &sqlite,
+        id,
+        "edge",
+        std::future::pending(),
+    ));
+    let mut queued = Box::pin(
+        sqlx::query("INSERT INTO writes VALUES (1)")
+            .execute_with_admission(&pool, Some((&sibling, id, "metadata"))),
+    );
+    // Poll both in order, keeping the first permit until we explicitly cancel.
+    tokio::select! {
+        biased;
+        _ = &mut active => panic!("pending write completed"),
+        _ = &mut queued => panic!("sibling bypassed admission"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(
+        sibling
+            .spawn_writers
+            .as_ref()
+            .context("missing gate")?
+            .available_permits(),
+        0
+    );
+    let count = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM writes").fetch_one(&pool);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), count()).await??,
+        0
+    );
+    drop(active);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), queued)
+            .await??
+            .rows_affected(),
+        1
+    );
+    assert_eq!(count().await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_writers_release_capacity_on_error_and_waiter_cancellation() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut sqlite = SqliteConfig::new_for_testing(home.path().abs());
+    sqlite.set_spawn_write_limit(std::num::NonZeroU16::new(2));
+    let gate = sqlite
+        .spawn_writers
+        .as_ref()
+        .context("missing write gate")?;
+    let write =
+        || super::spawn_attempt::<()>(&sqlite, ThreadId::new(), "edge", std::future::pending());
+    let mut first = Box::pin(write());
+    let mut second = Box::pin(write());
+    let mut waiter = Box::pin(write());
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("first write completed"),
+        _ = &mut second => panic!("second write completed"),
+        _ = &mut waiter => panic!("waiting write completed"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(gate.available_permits(), 0);
+    drop(waiter);
+    drop(first);
+    assert_eq!(gate.available_permits(), 1);
+    let failed = super::spawn_attempt::<()>(&sqlite, ThreadId::new(), "link", async {
+        Err(sqlx::Error::RowNotFound)
+    })
+    .await;
+    assert!(matches!(failed, Err(sqlx::Error::RowNotFound)));
+    assert_eq!(gate.available_permits(), 1);
+    drop(second);
+    assert_eq!(gate.available_permits(), 2);
+    Ok(())
+}

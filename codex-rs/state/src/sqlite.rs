@@ -198,6 +198,7 @@ pub struct SqliteConfig {
     logs_is_nfs: Arc<OnceCell<bool>>,
     enforce_delete_on_nfs: bool,
     quick_check_manager: SqliteQuickCheckManager,
+    spawn_writers: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 // Directory locks, cached filesystem information, and validation history are operational state,
@@ -236,6 +237,7 @@ impl SqliteConfig {
             logs_is_nfs: Arc::new(OnceCell::new()),
             enforce_delete_on_nfs,
             quick_check_manager: SqliteQuickCheckManager::new(),
+            spawn_writers: None,
         }
     }
 
@@ -244,6 +246,13 @@ impl SqliteConfig {
     pub fn enable_delete_mode_on_nfs(mut self, enabled: bool) -> Self {
         self.enforce_delete_on_nfs = enabled;
         self
+    }
+
+    /// Limit concurrent spawn-edge and child metadata writes to the state DB.
+    /// Configure before opening the runtime. Clones share the same admission queue.
+    pub fn set_spawn_write_limit(&mut self, limit: Option<std::num::NonZeroU16>) {
+        self.spawn_writers =
+            limit.map(|n| Arc::new(tokio::sync::Semaphore::new(usize::from(n.get()))));
     }
 
     pub fn new_for_testing(sqlite_home: AbsolutePathBuf) -> Self {
