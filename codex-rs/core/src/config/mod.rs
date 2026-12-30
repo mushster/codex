@@ -4784,6 +4784,9 @@ impl Config {
             sqlite_home,
             enforce_delete_on_nfs,
         );
+        if features.enabled(Feature::MultiAgentV2ParallelSpawn) {
+            sqlite.set_spawn_write_limit(Some(std::num::NonZeroU16::MIN));
+        }
         let requirements = config_layer_stack.requirements_toml();
         if cfg.log_dir.is_some() && requirements.sqlite_home.is_none() {
             sqlite = sqlite.with_local_logs_home(log_dir.clone());

@@ -11,10 +11,26 @@ static EVENTS: Mutex<BTreeMap<String, Phases>> = Mutex::new(BTreeMap::new());
 #[derive(Default)]
 pub(super) struct Phases {
     thread: String,
+    operation: String,
+    writes: Vec<Write>,
     times: BTreeMap<&'static str, u128>,
 }
 
+struct Write {
+    at: Instant,
+    operation: String,
+    queue: u128,
+    duration: u128,
+    failed: u128,
+}
+
 impl Visit for Phases {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "operation" {
+            self.operation = value.to_owned();
+        }
+    }
+
     fn record_u128(&mut self, field: &Field, value: u128) {
         self.times.insert(field.name(), value);
     }
@@ -30,12 +46,23 @@ struct Capture;
 
 impl<S: tracing::Subscriber> Layer<S> for Capture {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let at = Instant::now();
         let mut phases = Phases::default();
         event.record(&mut phases);
         let id = std::mem::take(&mut phases.thread);
         assert!(!id.is_empty());
         let mut events = EVENTS.lock().expect("phase lock");
         let entry = events.entry(id).or_default();
+        if event.metadata().name() == "agent.spawn.sqlite" {
+            entry.writes.push(Write {
+                at,
+                operation: phases.operation,
+                queue: phases.times["queue_ns"],
+                duration: phases.times["write_ns"],
+                failed: phases.times.get("failed").copied().unwrap_or_default(),
+            });
+            return;
+        }
         for (name, value) in phases.times {
             assert!(
                 entry.times.insert(name, value).is_none(),
@@ -51,7 +78,8 @@ pub(super) fn install() {
         let filter = tracing_subscriber::filter::filter_fn(|meta| {
             matches!(
                 meta.name(),
-                "agent.spawn.phases"
+                "agent.spawn.sqlite"
+                    | "agent.spawn.phases"
                     | "agent.spawn.parent_history"
                     | "agent.spawn.session_init"
                     | "agent.spawn.fork_read"
@@ -64,12 +92,24 @@ pub(super) fn install() {
     });
 }
 
-pub(super) fn take(thread: &str, fork: &str, parallel: bool) -> Result<Phases> {
-    let phases = EVENTS
+pub(super) fn discard(thread: &str) {
+    EVENTS.lock().expect("phase lock").remove(thread);
+}
+
+pub(super) fn take(thread: &str, fork: &str, parallel: bool, request: Instant) -> Result<Phases> {
+    let mut phases = EVENTS
         .lock()
         .expect("phase lock")
         .remove(thread)
         .context("missing spawn measurements")?;
+    phases.writes.retain(|w| w.at <= request);
+    ensure!(
+        phases
+            .writes
+            .iter()
+            .any(|w| w.operation == "edge" && w.failed == 0),
+        "missing SQLite edge write"
+    );
     let times = &phases.times;
     ensure!(times.contains_key("fork_ns") == (fork == "all"));
     ensure!(
@@ -111,6 +151,23 @@ const INIT_PHASES: [&str; 5] = [
 ];
 
 impl Phases {
+    pub(super) fn sqlite_csv(&self) -> String {
+        let mut failures = 0;
+        let columns = ["edge", "metadata", "link", "history"].map(|op| {
+            let mut count = 0;
+            let mut queue = 0;
+            let mut duration = 0;
+            for w in self.writes.iter().filter(|w| w.operation == op) {
+                count += 1;
+                queue += w.queue;
+                duration += w.duration;
+                failures += w.failed;
+            }
+            format!("{count},{queue},{duration}")
+        });
+        format!("{},{failures}", columns.join(","))
+    }
+
     pub(super) fn schedule_csv(&self) -> String {
         [
             "polls",

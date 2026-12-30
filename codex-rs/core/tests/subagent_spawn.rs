@@ -17,6 +17,10 @@
 //! flush/read are part of fork. The probe starts at first poll. Set SPAWN_EIGHT_ONLY=1
 //! for parallel eight-child cases, SPAWN_WORKERS to vary Tokio workers (default four)
 //! or SPAWN_EVENT_INTERVAL to change how often workers check I/O and timers.
+//! ^sqlite, reports counts and summed queue and execution times through each child's
+//! first request. Execution includes SQLx pool and lock waits. SPAWN_SQLITE_WRITERS
+//! sets the parallel state writer limit (default 1, 0 disables the gate). The separate
+//! history database retains its existing writer. Serial controls bypass the new gate.
 //! SPAWN_WINDOW limits parallel spawn handlers in the benchmark observer only.
 //! Admission is FIFO at the start callback. Permits return at handler completion,
 //! before the child model responds. Queue delay is included in the batch time.
@@ -197,6 +201,13 @@ fn fixture(parallel: bool) -> TestCodexBuilder {
         })
         .with_config(move |config| {
             if parallel {
+                let limit = std::env::var("SPAWN_SQLITE_WRITERS")
+                    .unwrap_or_else(|_| "1".into())
+                    .parse::<u16>()
+                    .expect("SPAWN_SQLITE_WRITERS must be a u16");
+                config
+                    .sqlite
+                    .set_spawn_write_limit(std::num::NonZeroU16::new(limit));
                 config
                     .features
                     .enable(Feature::MultiAgentV2ParallelSpawn)
@@ -324,6 +335,7 @@ async fn batch(
         .await;
     server.shutdown().await;
     ensure!(report.submit_failed.is_empty() && report.timed_out.is_empty());
+    phases::discard(&root);
     let calls = std::mem::take(&mut *observer.calls.lock().expect("trace lock"));
     ensure!(calls.len() == count && arrivals.len() == count);
     calls
@@ -332,7 +344,7 @@ async fn batch(
             let (request, thread) = arrivals.remove(&id).context("missing child request")?;
             let sample = Sample {
                 request,
-                phases: phases::take(&thread, fork, parallel)?,
+                phases: phases::take(&thread, fork, parallel, request)?,
                 id,
                 dispatch: trace.dispatched.context("missing dispatch")?,
                 start: trace.started.context("missing start")?,
@@ -433,6 +445,9 @@ async fn run_scaling() -> Result<()> {
         cases.retain(|(count, _, _, parallel)| *count == 8 && *parallel);
     }
     println!(
+        "sqlite,round,children,kb,fork,worker,parallel,edge_count,edge_queue_ns,edge_write_ns,metadata_count,metadata_queue_ns,metadata_write_ns,link_count,link_queue_ns,link_write_ns,history_count,history_queue_ns,history_write_ns,failed_attempts"
+    );
+    println!(
         "schedule,round,children,kb,fork,worker,parallel,polls,busy_ns,ready_ns,parked_ns,longest_ready_ns,edge_ns,flush_ns,read_ns,flush_reused"
     );
     println!(
@@ -480,6 +495,11 @@ async fn run_scaling() -> Result<()> {
                     ns(s.start),
                     ns(s.end),
                     ns(s.request)
+                );
+                println!(
+                    "sqlite,{round},{count},{kb},{fork},{},{parallel},{}",
+                    s.id,
+                    s.phases.sqlite_csv()
                 );
                 println!(
                     "schedule,{round},{count},{kb},{fork},{},{parallel},{}",
