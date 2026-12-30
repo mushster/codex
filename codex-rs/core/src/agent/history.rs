@@ -417,8 +417,14 @@ pub(super) async fn prepare_forked_history(
         (MultiAgentVersion::Disabled | MultiAgentVersion::V1, _)
         | (MultiAgentVersion::V2 | MultiAgentVersion::V3, _) => (None, None),
     };
-    let parent_history_mode = parent_thread.session.history_mode().await;
-    let read = if let Some(child) = local_child
+    let opts = config.spawn_optimizations;
+    let parent_history_mode = if opts.direct_history_mode {
+        parent_thread.session.history_mode().await
+    } else {
+        parent_thread.config_snapshot().await.history_mode
+    };
+    let shared = if let Some(child) = local_child
+        && (opts.share_reads || opts.share_flushes)
         && multi_agent_version.uses_v2_runtime()
         && parent_history_mode == ThreadHistoryMode::Paginated
         && config.features.enabled(Feature::MultiAgentV2ParallelSpawn)
@@ -426,14 +432,24 @@ pub(super) async fn prepare_forked_history(
         let reads = parent_thread
             .thread_extension_data()
             .get_or_init(super::fork_reads::ForkReads::default);
-        Some((child, reads.join().await, reads))
+        Some((child, reads))
+    } else {
+        None
+    };
+    // Join before the barrier so readers overlap even when each flushes independently.
+    let read = if let Some((child, reads)) = &shared
+        && opts.share_reads
+    {
+        Some((*child, reads.join().await))
     } else {
         None
     };
     // `record_conversation_items` only queues persistence writes asynchronously.
     // Flush before snapshotting store history for a fork.
     let flush_start = std::time::Instant::now();
-    let flush_reused = if let Some((_, _, reads)) = &read {
+    let flush_reused = if let Some((_, reads)) = &shared
+        && opts.share_flushes
+    {
         let reused = reads
             .flush(async {
                 let materialized = parent_thread
@@ -458,7 +474,7 @@ pub(super) async fn prepare_forked_history(
     let destination_history_mode = matches!(parent_history_mode, ThreadHistoryMode::Paginated)
         .then_some(ThreadHistoryMode::Paginated);
     let load = || load_agent_model_context(state, parent_thread_id, parent_history_mode);
-    let mut forked_rollout_items = if let Some((child, group, _)) = read {
+    let mut forked_rollout_items = if let Some((child, group)) = read {
         let (items, reused) =
             super::fork_reads::read(group, parent_thread_id, load, |revision| async move {
                 let params = LoadThreadHistoryParams {

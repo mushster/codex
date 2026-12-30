@@ -97,7 +97,14 @@ pub(super) fn discard(thread: &str) {
     EVENTS.lock().expect("phase lock").remove(thread);
 }
 
-pub(super) fn take(thread: &str, fork: &str, parallel: bool, request: Instant) -> Result<Phases> {
+pub(super) fn take(
+    thread: &str,
+    fork: &str,
+    parallel: bool,
+    request: Instant,
+    scenario: Option<&MixedHistory>,
+) -> Result<Phases> {
+    let ablated = |name: &str| scenario.is_some_and(|s| s.disabled.contains(name));
     let mut phases = EVENTS
         .lock()
         .expect("phase lock")
@@ -116,9 +123,16 @@ pub(super) fn take(thread: &str, fork: &str, parallel: bool, request: Instant) -
         );
     }
     let times = &phases.times;
+    if let Some(options) = scenario {
+        let skip = options.attachments == 0 && !ablated("empty");
+        ensure!(
+            times.get("attachment_skipped") == Some(&u128::from(skip)),
+            "unexpected attachment path"
+        );
+    }
     ensure!(times.contains_key("fork_ns") == (fork == "all"));
     ensure!(
-        times.contains_key("reused") == (parallel && fork == "all"),
+        times.contains_key("reused") == (parallel && fork == "all" && !ablated("reads")),
         "unexpected snapshot path"
     );
     let mut sum = times.get("fork_ns").copied().unwrap_or_default();
@@ -137,7 +151,7 @@ pub(super) fn take(thread: &str, fork: &str, parallel: bool, request: Instant) -
         init <= times["create_ns"],
         "session init exceeds child creation"
     );
-    ensure!(times.contains_key("flush_reused") == (parallel && fork == "all"));
+    ensure!(times.contains_key("flush_reused") == (parallel && fork == "all" && !ablated("flush")));
     ensure!(times["edge_ns"] <= times["durability_ns"]);
     if fork == "all" {
         ensure!(times["flush_ns"] + times["read_ns"] <= times["fork_ns"]);
@@ -206,6 +220,7 @@ impl Phases {
         let total = t["attachment_total_ns"];
         let skipped = t["attachment_skipped"];
         ensure!(probe + wait + write == total && total <= t["create_ns"]);
+
         ensure!(skipped == 0 || (expected == 0 && wait == 0 && write == 0));
         Ok(format!(
             "{probe},{wait},{write},{total},{expected},{skipped}"

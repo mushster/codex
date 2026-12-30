@@ -421,6 +421,31 @@ impl PluginMcpLaunch {
     }
 }
 
+/// Independent runtime choices for measuring the fork pipeline. These do not
+/// enable parallel spawning or change the set of eligible sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnOptimizations {
+    pub parallel_dispatch: bool,
+    pub direct_history_mode: bool,
+    pub share_reads: bool,
+    pub share_flushes: bool,
+    pub lightweight_replay: bool,
+    pub batch_checkpoints: bool,
+}
+
+impl Default for SpawnOptimizations {
+    fn default() -> Self {
+        Self {
+            parallel_dispatch: true,
+            direct_history_mode: true,
+            share_reads: true,
+            share_flushes: true,
+            lightweight_replay: true,
+            batch_checkpoints: true,
+        }
+    }
+}
+
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Permissions {
@@ -1119,6 +1144,7 @@ pub struct Config {
 
     /// Resolved configuration shared by all Codex SQLite databases.
     pub sqlite: codex_state::SqliteConfig,
+    pub spawn_optimizations: SpawnOptimizations,
 
     /// Directory for log files (defaults to `$CODEX_HOME/log`).
     /// SQLite logs use this directory only when `log_dir` is explicitly configured
@@ -4786,6 +4812,8 @@ impl Config {
         );
         if features.enabled(Feature::MultiAgentV2ParallelSpawn) {
             sqlite.set_spawn_write_limit(Some(std::num::NonZeroU16::MIN));
+            sqlite.check_spawn_edges = true;
+            sqlite.probe_empty_attachments = true;
         }
         let requirements = config_layer_stack.requirements_toml();
         if cfg.log_dir.is_some() && requirements.sqlite_home.is_none() {
@@ -5137,6 +5165,7 @@ impl Config {
             agent_interrupt_message_enabled,
             codex_home,
             sqlite,
+            spawn_optimizations: SpawnOptimizations::default(),
             log_dir,
             config_layer_stack,
             application_network_policy: Default::default(),

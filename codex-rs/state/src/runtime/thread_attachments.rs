@@ -52,7 +52,7 @@ impl StateRuntime {
         // Only an empty copy can finish at this read snapshot. Check both facts in
         // one statement so a concurrent add cannot fall between separate reads.
         // Otherwise revalidate both under the writer lock, without upgrading a read.
-        let probed = if self.sqlite.limits_spawn_writes() {
+        let probed = if self.sqlite.probe_empty_attachments {
             let has_rows = sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM thread_attachments WHERE thread_id = ?) FROM threads WHERE id = ?",
             )
@@ -69,7 +69,10 @@ impl StateRuntime {
         } else {
             start
         };
-        let mut transaction = self.pool.begin_immediate().await?;
+        let (mut transaction, permit) = self
+            .sqlite
+            .begin_attachment_copy(self.pool.as_ref())
+            .await?;
         let acquired = Instant::now();
         let exists = sqlx::query_scalar::<_, i64>("SELECT 1 FROM threads WHERE id = ?")
             .bind(&destination)
@@ -101,6 +104,7 @@ impl StateRuntime {
             .await?;
         }
         transaction.commit().await?;
+        drop(permit);
         record_copy(probed, acquired, count, false);
         Ok(())
     }
