@@ -21,6 +21,9 @@
 //! first request. Execution includes SQLx pool and lock waits. SPAWN_SQLITE_WRITERS
 //! sets the parallel state writer limit (default 1, 0 disables the gate). The separate
 //! history database retains its existing writer. Serial controls bypass the new gate.
+//! Set SPAWN_ATTACHMENTS=0 or a positive row count to benchmark parallel full forks
+//! with 128 synthetic history items. ^attachments, splits copy time within creation
+//! into the read probe, pool + BEGIN IMMEDIATE wait and transaction through commit.
 //! SPAWN_WINDOW limits parallel spawn handlers in the benchmark observer only.
 //! Admission is FIFO at the start callback. Permits return at handler completion,
 //! before the child model responds. Queue delay is included in the batch time.
@@ -59,6 +62,7 @@ use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
+use serde_json::json;
 use tokio::sync::oneshot;
 
 #[path = "subagent_spawn/phases.rs"]
@@ -234,6 +238,35 @@ fn fixture(parallel: bool) -> TestCodexBuilder {
         })
 }
 
+// Split decimal kB of text across 32 turns. Exclude protocol framing and tool arguments.
+// Cap each tool result so the fixture exercises replay without output truncation.
+fn mixed_history(kb: usize) -> Result<Vec<codex_protocol::models::ResponseItem>> {
+    let mut history = Vec::with_capacity(128);
+    let bytes = kb * 1000 / 32;
+    let tool = (bytes / 2).min(4000);
+    let user = bytes / 4;
+    let text = |size: usize| {
+        let line = "let value = read_config(path)?; ";
+        line.repeat(size.div_ceil(line.len()))[..size].to_owned()
+    };
+    for i in 0..32 {
+        let id = format!("fixture_{i}");
+        history.push(responses::user_message_item(&text(user)));
+        history.push(serde_json::from_value(json!({
+            "type":"function_call", "call_id":id, "name":"exec_command",
+            "arguments":r#"{"cmd":"cat config.rs"}"#
+        }))?);
+        history.push(serde_json::from_value(json!({
+            "type":"function_call_output", "call_id":id, "output":text(tool)
+        }))?);
+        history.push(serde_json::from_value(json!({
+            "type":"message", "role":"assistant",
+            "content":[{"type":"output_text","text":text(bytes - user - tool)}]
+        }))?);
+    }
+    Ok(history)
+}
+
 async fn batch(
     count: usize,
     kb: usize,
@@ -241,6 +274,7 @@ async fn batch(
     parallel: bool,
     window: Option<usize>,
     verify_checkpoint: bool,
+    attachments: Option<usize>,
 ) -> Result<Vec<Sample>> {
     phases::install();
     let (server, releases) = gated_server(
@@ -254,13 +288,38 @@ async fn batch(
     });
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.tool_lifecycle_contributor(observer.clone());
-    let test = fixture(parallel)
+    let mut builder = fixture(parallel);
+    if attachments.is_some() {
+        builder = builder.with_model_info_override("test-gpt-5.1-codex", |model| {
+            model.context_window = Some(2_000_000);
+            model.auto_compact_token_limit = Some(1_800_000);
+        });
+    }
+    let test = builder
         .with_extensions(Arc::new(extensions.build()))
         .build_with_streaming_server(&server)
         .await?;
     let mut created = test.thread_manager.subscribe_thread_created();
     // Decimal kB of synthetic user context. Do not conflate bytes with billed tokens.
-    let prompt = format!("seed{}", " red".repeat(kb * 250 - 1));
+    let prompt = if let Some(n) = attachments {
+        test.codex.ensure_rollout_materialized().await;
+        let state = test.codex.state_db().context("missing state database")?;
+        for i in 0..n {
+            let key = format!("fixture-{i}");
+            state
+                .add_thread_attachment(
+                    test.session_configured.thread_id,
+                    "document",
+                    &key,
+                    &json!({"path":key}),
+                )
+                .await?;
+        }
+        test.codex.inject_response_items(mixed_history(kb)?).await?;
+        "Start the workers.".to_owned()
+    } else {
+        format!("seed{}", " red".repeat(kb * 250 - 1))
+    };
     test.start_text_turn(&prompt).await?;
     tokio::time::timeout(
         Duration::from_secs(30),
@@ -288,8 +347,26 @@ async fn batch(
             prompt_count == usize::from(!child || fork == "all"),
             "wrong inherited context for child={child} fork={fork}"
         );
+        let fixture_output = |i: &Value| {
+            i["call_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("fixture_"))
+        };
+        if attachments.is_some() {
+            let copied = items
+                .iter()
+                .filter(|i| i["type"] == "function_call_output" && fixture_output(i))
+                .count();
+            ensure!(
+                copied == 32,
+                "expected 32 inherited fixture results, got {copied}"
+            );
+        }
         if !child {
-            for item in items.iter().filter(|i| i["type"] == "function_call_output") {
+            for item in items
+                .iter()
+                .filter(|i| i["type"] == "function_call_output" && !fixture_output(i))
+            {
                 let id = item["call_id"].as_str().context("missing call id")?;
                 let output: Value =
                     serde_json::from_str(item["output"].as_str().context("missing result")?)?;
@@ -327,8 +404,24 @@ async fn batch(
     }
     wait_for_successful_turn(&test.codex).await;
     for _ in 0..count {
-        let child = test.thread_manager.get_thread(created.try_recv()?).await?;
+        let child_id = created.try_recv()?;
+        let child = test.thread_manager.get_thread(child_id).await?;
         wait_for_successful_turn(&child).await;
+        if let Some(n) = attachments {
+            let state = test.codex.state_db().context("missing state database")?;
+            let page = state.list_thread_attachments(child_id, None, 100).await?;
+            ensure!(page.attachments.len() == n && page.next_cursor.is_none());
+            for i in 0..n {
+                let key = format!("fixture-{i}");
+                ensure!(
+                    page.attachments.iter().any(|a| a.thread_id == child_id
+                        && a.attachment_type == "document"
+                        && a.identity_key == key
+                        && a.payload == json!({"path":key})),
+                    "missing copied attachment {key}"
+                );
+            }
+        }
         if verify_checkpoint {
             use codex_rollout::RolloutItem;
             use codex_rollout::RolloutRecorder;
@@ -410,11 +503,41 @@ fn distinguishes_queued_and_overlapping_calls() {
 async fn verify_spawn_trace() -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     for fork in ["none", "all"] {
-        let serial = batch(2, 4, fork, false, None, /*verify_checkpoint*/ true).await?;
+        let serial = batch(
+            2, 4, fork, false, None, /*verify_checkpoint*/ true, None,
+        )
+        .await?;
         assert_eq!(peak(&serial, |s| s.start), 1);
-        batch(4, 4, fork, true, None, /*verify_checkpoint*/ true).await?;
-        let limited = batch(4, 4, fork, true, Some(2), /*verify_checkpoint*/ true).await?;
+        batch(
+            4, 4, fork, true, None, /*verify_checkpoint*/ true, None,
+        )
+        .await?;
+        let limited = batch(
+            4,
+            4,
+            fork,
+            true,
+            Some(2),
+            /*verify_checkpoint*/ true,
+            None,
+        )
+        .await?;
         assert!(peak(&limited, |s| s.start) <= 2);
+    }
+    for n in [0, 2] {
+        let samples = batch(
+            4,
+            40,
+            "all",
+            true,
+            None,
+            /*verify_checkpoint*/ true,
+            Some(n),
+        )
+        .await?;
+        for sample in samples {
+            sample.phases.attachment_csv(n)?;
+        }
     }
     Ok(())
 }
@@ -448,8 +571,19 @@ async fn run_scaling() -> Result<()> {
     if let Some(limit) = window {
         ensure!((1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit));
     }
+    let attachments = std::env::var("SPAWN_ATTACHMENTS")
+        .ok()
+        .map(|s| s.parse::<usize>())
+        .transpose()?;
+    ensure!(attachments.is_none_or(|n| n <= 100));
     let mut cases = Vec::new();
     for count in [1, 2, 4, 8] {
+        if attachments.is_some() {
+            for kb in [40, 200, 400, 800, 1600] {
+                cases.push((count, kb, "all", true));
+            }
+            continue;
+        }
         for kb in [4, 40, 200, 400] {
             for fork in ["none", "all"] {
                 for parallel in [false, true] {
@@ -476,6 +610,11 @@ async fn run_scaling() -> Result<()> {
     println!(
         "creation,round,children,kb,fork,worker,parallel,setup_ns,join_ns,services_ns,history_ns,finish_ns,other_create_ns,snapshot_reused"
     );
+    if attachments.is_some() {
+        println!(
+            "attachments,round,children,kb,fork,worker,parallel,probe_ns,wait_ns,write_ns,total_ns,rows,skipped"
+        );
+    }
     let mut results = BTreeMap::new();
     for round in 0..=repeats {
         // Interleave configurations and rotate their order. Discard one complete warm-up.
@@ -488,6 +627,7 @@ async fn run_scaling() -> Result<()> {
                 parallel,
                 if parallel { window } else { None },
                 /*verify_checkpoint*/ false,
+                attachments,
             )
             .await
             .with_context(|| {
@@ -506,6 +646,13 @@ async fn run_scaling() -> Result<()> {
             let handlers = peak(&samples, |s| s.start);
             ensure!(window.is_none_or(|limit| handlers <= limit));
             for s in &samples {
+                if let Some(n) = attachments {
+                    println!(
+                        "attachments,{round},{count},{kb},{fork},{},{parallel},{}",
+                        s.id,
+                        s.phases.attachment_csv(n)?
+                    );
+                }
                 println!(
                     "spawn,{round},{count},{kb},{fork},{},{},{},{},{},{pending},{handlers},{parallel}",
                     s.id,

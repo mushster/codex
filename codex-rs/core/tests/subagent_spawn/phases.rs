@@ -79,6 +79,7 @@ pub(super) fn install() {
             matches!(
                 meta.name(),
                 "agent.spawn.sqlite"
+                    | "agent.spawn.attachments"
                     | "agent.spawn.phases"
                     | "agent.spawn.parent_history"
                     | "agent.spawn.session_init"
@@ -191,6 +192,24 @@ impl Phases {
                 .unwrap_or_default()
         })
         .join(",")
+    }
+
+    pub(super) fn attachment_csv(&self, expected: usize) -> Result<String> {
+        let t = &self.times;
+        ensure!(
+            t.get("attachment_rows") == Some(&(expected as u128)),
+            "missing or incorrect attachment copy"
+        );
+        let probe = t["attachment_probe_ns"];
+        let wait = t["attachment_wait_ns"];
+        let write = t["attachment_write_ns"];
+        let total = t["attachment_total_ns"];
+        let skipped = t["attachment_skipped"];
+        ensure!(probe + wait + write == total && total <= t["create_ns"]);
+        ensure!(skipped == 0 || (expected == 0 && wait == 0 && write == 0));
+        Ok(format!(
+            "{probe},{wait},{write},{total},{expected},{skipped}"
+        ))
     }
 
     pub(super) fn creation_csv(&self) -> String {

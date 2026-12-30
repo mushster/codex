@@ -24,6 +24,7 @@ use sqlx::QueryBuilder;
 use sqlx::Row;
 use sqlx::Sqlite;
 use sqlx::sqlite::SqliteRow;
+use std::time::Instant;
 use uuid::Uuid;
 
 impl StateRuntime {
@@ -33,7 +34,9 @@ impl StateRuntime {
         source_thread_id: ThreadId,
         destination_thread_id: ThreadId,
     ) -> anyhow::Result<()> {
+        let start = Instant::now();
         let mut transaction = self.pool.begin_immediate().await?;
+        let acquired = Instant::now();
         let destination = destination_thread_id.to_string();
         let exists = sqlx::query_scalar::<_, i64>("SELECT 1 FROM threads WHERE id = ?")
             .bind(&destination)
@@ -50,6 +53,7 @@ impl StateRuntime {
         .fetch_all(&mut *transaction)
         .await?;
         let created_at = Utc::now().timestamp();
+        let count = rows.len();
         for row in rows {
             sqlx::query(
                 "INSERT INTO thread_attachments (id, thread_id, attachment_type, identity_key, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -64,6 +68,17 @@ impl StateRuntime {
             .await?;
         }
         transaction.commit().await?;
+        let end = Instant::now();
+        tracing::trace!(
+            name: "agent.spawn.attachments",
+            child_thread_id = %destination_thread_id,
+            attachment_probe_ns = 0_u128,
+            attachment_wait_ns = acquired.duration_since(start).as_nanos(),
+            attachment_write_ns = end.duration_since(acquired).as_nanos(),
+            attachment_total_ns = end.duration_since(start).as_nanos(),
+            attachment_rows = count as u128,
+            attachment_skipped = 0_u128,
+        );
         Ok(())
     }
 
