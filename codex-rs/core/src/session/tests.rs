@@ -5914,9 +5914,9 @@ enabled = false
     let selected = session
         .services
         .thread_extension_data
-        .get::<CatalogModel>()
+        .get::<ModelInfo>()
         .expect("replay publishes the child's model");
-    assert!(Arc::ptr_eq(&selected, replay.model_info()));
+    assert!(Arc::ptr_eq(&selected, &replay.model_info().model));
 
     let child_turn = session
         .new_turn_with_default_settings("role-skill-turn".to_string(), Default::default())
