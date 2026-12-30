@@ -28,6 +28,8 @@
 //! dispatch, mode, reads, flush, replay, edge, checkpoint, empty. The writer
 //! limit is independent. SPAWN_ADMIT_ATTACHMENTS=1 queues transactional copies
 //! behind the same writer limit. These switches are only read by this test.
+//! SPAWN_STUDY=1 rotates all variants inside every mixed-history case. A
+//! variant,name marker precedes each batch of child rows and each summary.
 //! SPAWN_WINDOW limits parallel spawn handlers in the benchmark observer only.
 //! Admission is FIFO at the start callback. Permits return at handler completion,
 //! before the child model responds. Queue delay is included in the batch time.
@@ -202,9 +204,51 @@ struct MixedHistory {
     attachments: usize,
     disabled: BTreeSet<String>,
     admit_attachments: bool,
+    writers: Option<u16>,
 }
 
 impl MixedHistory {
+    fn variants(scenario: Option<Self>) -> Result<Vec<(&'static str, Option<Self>)>> {
+        if std::env::var("SPAWN_STUDY").as_deref() != Ok("1") {
+            return Ok(vec![("default", scenario)]);
+        }
+        let base = scenario.context("study requires SPAWN_ATTACHMENTS")?;
+        ensure!(
+            base.disabled.is_empty()
+                && !base.admit_attachments
+                && std::env::var_os("SPAWN_SQLITE_WRITERS").is_none(),
+            "study controls its own optimizations"
+        );
+        let mut variants = Vec::new();
+        for (name, disabled) in [
+            ("tip", ""),
+            ("serial", "dispatch"),
+            ("snapshot", "mode"),
+            ("reads", "reads"),
+            ("replay", "replay"),
+            ("flush", "flush"),
+            ("parent", "reads,flush"),
+            ("unlimited", ""),
+            ("two", ""),
+            ("edge", "edge"),
+            ("checkpoint", "checkpoint"),
+            ("writes", "edge,checkpoint"),
+            ("transaction", "empty"),
+            ("unified", ""),
+        ] {
+            let mut options = base.clone();
+            options.disabled = disabled.split_terminator(',').map(str::to_owned).collect();
+            options.admit_attachments = name == "unified";
+            options.writers = Some(match name {
+                "unlimited" => 0,
+                "two" => 2,
+                _ => 1,
+            });
+            variants.push((name, Some(options)));
+        }
+        Ok(variants)
+    }
+
     fn from_env() -> Result<Option<Self>> {
         let disabled = std::env::var("SPAWN_ABLATE").unwrap_or_default();
         let admission = std::env::var("SPAWN_ADMIT_ATTACHMENTS").unwrap_or_else(|_| "0".into());
@@ -356,6 +400,11 @@ async fn batch(
                 config.sqlite.check_spawn_edges = !options.disabled.contains("edge");
                 config.sqlite.probe_empty_attachments = !options.disabled.contains("empty");
                 config.sqlite.admit_attachment_writes = options.admit_attachments;
+                if let Some(limit) = options.writers {
+                    config
+                        .sqlite
+                        .set_spawn_write_limit(std::num::NonZeroU16::new(limit));
+                }
             })
             .with_model_info_override("test-gpt-5.1-codex", |model| {
                 model.context_window = Some(2_000_000);
@@ -643,6 +692,7 @@ async fn run_scaling() -> Result<()> {
     }
     let scenario = MixedHistory::from_env()?;
     let attachments = scenario.as_ref().map(|s| s.attachments);
+    let variants = MixedHistory::variants(scenario)?;
     let mut cases = Vec::new();
     for count in [1, 2, 4, 8] {
         if attachments.is_some() {
@@ -685,8 +735,17 @@ async fn run_scaling() -> Result<()> {
     let mut results = BTreeMap::new();
     for round in 0..=repeats {
         // Interleave configurations and rotate their order. Discard one complete warm-up.
-        for i in 0..cases.len() {
-            let (count, kb, fork, parallel) = cases[(i * 13 + round * 7) % cases.len()];
+        for i in 0..cases.len() * variants.len() {
+            let case = i / variants.len();
+            let (count, kb, fork, parallel) = cases[(case * 13 + round * 7) % cases.len()];
+            // Keep each comparison adjacent, reverse order on alternate rounds
+            // and rotate who goes first across sizes.
+            let position = if round % 2 == 0 {
+                i
+            } else {
+                variants.len() - 1 - i % variants.len()
+            };
+            let (name, scenario) = &variants[(position + case + round / 2) % variants.len()];
             let samples = batch(
                 count,
                 kb,
@@ -717,6 +776,9 @@ async fn run_scaling() -> Result<()> {
             let handlers = peak(&samples, |s| s.start);
             ensure!(window.is_none_or(|limit| handlers <= limit));
             ensure!(parallel || handlers == 1);
+            if variants.len() > 1 {
+                println!("variant,{name}");
+            }
             for s in &samples {
                 if let Some(n) = attachments {
                     println!(
@@ -755,7 +817,7 @@ async fn run_scaling() -> Result<()> {
                 );
             }
             let (requests, finishes, queued, overlap) = results
-                .entry((count, kb, fork, parallel))
+                .entry((count, kb, fork, parallel, name))
                 .or_insert_with(|| (Vec::new(), Vec::new(), 0, 0));
             let last = |time: fn(&Sample) -> Instant| {
                 ns(samples.iter().map(time).max().expect("nonempty batch")) / 1_000
@@ -769,7 +831,12 @@ async fn run_scaling() -> Result<()> {
     println!(
         "summary,children,kb,fork,last_request_p50_us,last_request_p95_us,last_finish_p50_us,last_finish_p95_us,batches_pending_together,batches_running_together,parallel"
     );
-    for ((count, kb, fork, parallel), (mut requests, mut finishes, queued, overlap)) in results {
+    for ((count, kb, fork, parallel, name), (mut requests, mut finishes, queued, overlap)) in
+        results
+    {
+        if variants.len() > 1 {
+            println!("variant,{name}");
+        }
         requests.sort_unstable();
         finishes.sort_unstable();
         let quantile = |times: &[u128], p: usize| times[(repeats * p).div_ceil(100) - 1];
