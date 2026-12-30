@@ -2070,7 +2070,7 @@ impl Session {
     }
 
     async fn record_initial_history(&self, conversation_history: InitialHistory) {
-        let (is_subagent, is_paginated_subagent) = {
+        let (is_subagent, is_paginated_subagent, is_thread_spawn) = {
             let state = self.state.lock().await;
             let session_configuration = &state.session_configuration;
             (
@@ -2081,6 +2081,10 @@ impl Session {
                 ) && matches!(
                     session_configuration.thread_source.as_ref(),
                     Some(ThreadSource::Subagent | ThreadSource::GuardianReview)
+                ),
+                matches!(
+                    session_configuration.session_source,
+                    SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
                 ),
             )
         };
@@ -2170,7 +2174,14 @@ impl Session {
                 None
             }
             InitialHistory::Forked(mut rollout_items) => {
-                let turn_context = self.new_default_turn().await;
+                // Prediction forks may also record a tool declaration notice below.
+                let preserve_parent_tools = self.preserve_parent_tool_declarations();
+                let turn_context =
+                    if is_paginated_subagent && is_thread_spawn && !preserve_parent_tools {
+                        self.new_subagent_replay_context().await
+                    } else {
+                        self.new_default_turn().await
+                    };
                 for record in &mut rollout_items {
                     if let RolloutItem::ResponseItem(envelope) = record {
                         self.assign_missing_response_item_id(&mut envelope.item);
@@ -2219,7 +2230,7 @@ impl Session {
                     }
                 }
                 self.persist_rollout_items(&rollout_items).await;
-                if self.preserve_parent_tool_declarations() {
+                if preserve_parent_tools {
                     let notice = DeveloperInstructions::new(
                         "<mcp_tools>\nMCP tools are unavailable for this request.\n</mcp_tools>",
                     )

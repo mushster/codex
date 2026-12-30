@@ -237,11 +237,12 @@ async fn batch(count: usize, kb: usize, fork: &'static str, parallel: bool) -> R
         let thread = meta["thread_id"].as_str().context("missing thread id")?;
         let child = thread != root;
         let items = body["input"].as_array().context("missing input")?;
-        let has_prompt = items
+        let prompt_count = items
             .iter()
-            .any(|item| item["content"][0]["text"] == prompt);
+            .filter(|item| item["content"][0]["text"] == prompt)
+            .count();
         ensure!(
-            has_prompt == (!child || fork == "all"),
+            prompt_count == usize::from(!child || fork == "all"),
             "wrong inherited context for child={child} fork={fork}"
         );
         if !child {
