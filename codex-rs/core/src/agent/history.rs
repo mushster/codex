@@ -415,7 +415,7 @@ pub(super) async fn prepare_forked_history(
         (MultiAgentVersion::Disabled | MultiAgentVersion::V1, _)
         | (MultiAgentVersion::V2 | MultiAgentVersion::V3, _) => (None, None),
     };
-    let parent_history_mode = parent_thread.config_snapshot().await.history_mode;
+    let parent_history_mode = parent_thread.session.history_mode().await;
     // `record_conversation_items` only queues persistence writes asynchronously.
     // Flush before snapshotting store history for a fork.
     parent_thread.ensure_rollout_materialized().await;

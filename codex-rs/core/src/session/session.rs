@@ -752,6 +752,11 @@ impl Session {
         state.session_configuration.originator.clone()
     }
 
+    /// Read the stored history mode without resolving model settings for a full snapshot.
+    pub(crate) async fn history_mode(&self) -> ThreadHistoryMode {
+        self.state.lock().await.session_configuration.history_mode
+    }
+
     pub(crate) async fn dynamic_tools(&self) -> Arc<[DynamicToolSpec]> {
         let state = self.state.lock().await;
         Arc::clone(&state.session_configuration.dynamic_tools)
