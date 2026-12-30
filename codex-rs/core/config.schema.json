@@ -1315,6 +1315,9 @@
             "multi_agent_v2_dynamic_tools": {
               "type": "boolean"
             },
+            "multi_agent_v2_parallel_spawn": {
+              "type": "boolean"
+            },
             "multi_env_copy_file": {
               "type": "boolean"
             },
@@ -9259,6 +9262,9 @@
           "$ref": "#/definitions/FeatureToml_for_MultiAgentV2ConfigToml"
         },
         "multi_agent_v2_dynamic_tools": {
+          "type": "boolean"
+        },
+        "multi_agent_v2_parallel_spawn": {
           "type": "boolean"
         },
         "multi_env_copy_file": {

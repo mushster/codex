@@ -1955,6 +1955,12 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
             } else {
                 NativeReview::Disabled
             };
+            let parallel_spawn = can_spawn_v2
+                && turn_context.multi_agent_version == MultiAgentVersion::V2
+                && turn_context
+                    .config
+                    .features
+                    .enabled(Feature::MultiAgentV2ParallelSpawn);
             if can_spawn_v2 {
                 let spawn_allowed = if native_tools {
                     context.tool_policy.allows(&ToolName::new(
@@ -2013,6 +2019,7 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                                 .clone(),
                         },
                         description("spawn_agent").map(str::to_owned),
+                        parallel_spawn,
                     ),
                     tool_namespace,
                     // Spawn composes the selected description with inheritance and usage guidance.
@@ -2078,7 +2085,9 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
             );
             registry.register_trusted_with_exposure(
                 multi_agent_v2_handler(
-                    ListAgentsHandlerV2,
+                    ListAgentsHandlerV2 {
+                        wait_for_spawns: parallel_spawn,
+                    },
                     tool_namespace,
                     model_messages.multi_agent_tool_description_override("list_agents"),
                     model_messages.multi_agent_tool_parameters_override("list_agents"),

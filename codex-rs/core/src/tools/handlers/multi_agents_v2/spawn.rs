@@ -17,16 +17,19 @@ use std::num::NonZeroUsize;
 pub(crate) struct Handler {
     options: SpawnAgentToolOptions,
     description_override: Option<String>,
+    parallel: bool,
 }
 
 impl Handler {
     pub(crate) fn new(
         options: SpawnAgentToolOptions,
         description_override: Option<String>,
+        parallel: bool,
     ) -> Self {
         Self {
             options,
             description_override,
+            parallel,
         }
     }
 }
@@ -34,6 +37,11 @@ impl Handler {
 impl ToolExecutor<ToolInvocation> for Handler {
     fn tool_name(&self) -> ToolName {
         ToolName::plain("spawn_agent")
+    }
+
+    fn supports_parallel_tool_calls(&self) -> bool {
+        // The local controller reserves pending residency and task paths before startup.
+        self.parallel
     }
 
     fn spec(&self) -> ToolSpec {

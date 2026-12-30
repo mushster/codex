@@ -305,6 +305,8 @@ pub enum Feature {
     ModelCatalogLookup,
     /// Inherit client-defined dynamic tools in fresh V2 subagents.
     MultiAgentV2DynamicTools,
+    /// Admit native V2 spawn calls alongside other parallel-capable tools.
+    MultiAgentV2ParallelSpawn,
     /// Inherit configured thread environments instead of temporary turn selections.
     SubagentThreadEnvironments,
     /// Use each subagent model's default context window and auto-compaction threshold.
@@ -2074,6 +2076,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::MultiAgentV2DynamicTools,
         audience: Audience::General,
         key: "multi_agent_v2_dynamic_tools",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::MultiAgentV2ParallelSpawn,
+        audience: Audience::General,
+        key: "multi_agent_v2_parallel_spawn",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

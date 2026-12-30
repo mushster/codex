@@ -1614,7 +1614,7 @@ async fn multi_agent_v2_list_agents_returns_completed_status() {
         )
         .await;
 
-    let output = ListAgentsHandlerV2
+    let output = ListAgentsHandlerV2::default()
         .handle(invocation(
             session,
             turn,
@@ -1710,7 +1710,7 @@ async fn multi_agent_v2_list_agents_filters_by_relative_path_prefix() {
         agent_role: None,
     });
 
-    let output = ListAgentsHandlerV2
+    let output = ListAgentsHandlerV2::default()
         .handle(invocation(
             Arc::new(session),
             Arc::new(turn),
@@ -1773,7 +1773,7 @@ async fn multi_agent_v2_list_agents_omits_closed_agents() {
         .await
         .expect("close_agent should succeed");
 
-    let output = ListAgentsHandlerV2
+    let output = ListAgentsHandlerV2::default()
         .handle(invocation(
             session,
             turn,
@@ -1844,7 +1844,7 @@ async fn multi_agent_v2_list_agents_keeps_interrupted_resident_agents() {
         .expect("interrupt_agent should succeed");
     let _ = expect_text_output(interrupt_output);
 
-    let output = ListAgentsHandlerV2
+    let output = ListAgentsHandlerV2::default()
         .handle(invocation(
             session,
             turn,
@@ -4226,7 +4226,7 @@ async fn multi_agent_v2_interrupt_agent_accepts_unloaded_task_name_target() {
         .expect("closed children should load");
     assert_eq!(closed_children, Vec::<ThreadId>::new());
 
-    let output = ListAgentsHandlerV2
+    let output = ListAgentsHandlerV2::default()
         .handle(invocation(
             session.clone(),
             turn.clone(),
