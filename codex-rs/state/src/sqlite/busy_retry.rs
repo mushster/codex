@@ -124,6 +124,40 @@ pub(crate) trait SqliteWriteQueryExt<'q>: Execute<'q, Sqlite> + 'q {
         }
     }
 
+    /// Execute a single metadata upsert returning whether its spawn edge exists.
+    /// Drain the statement through SQLITE_DONE before trusting the flag. A commit
+    /// error may arrive after the RETURNING row, including a retryable BUSY.
+    fn upsert_with_edge_check<'e>(
+        mut self,
+        pool: &'e SqlitePool,
+        config: &'e SqliteConfig,
+        id: ThreadId,
+    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send + 'e
+    where
+        'q: 'e,
+    {
+        async move {
+            let arguments = self
+                .take_arguments()
+                .map_err(sqlx::Error::Encode)?
+                .unwrap_or_default();
+            let sql = self.sql();
+            let rows = retry_when(
+                || {
+                    let query =
+                        sqlx::query_scalar_with::<_, bool, _>(sql.clone(), arguments.clone());
+                    spawn_attempt(config, id, "metadata", query.fetch_all(pool))
+                },
+                |error| is_busy(error),
+            )
+            .await?;
+            match rows.as_slice() {
+                [exists] => Ok(*exists),
+                _ => Err(sqlx::Error::Protocol("expected one spawn edge flag".into())),
+            }
+        }
+    }
+
     /// Reserve the writer slot for a RETURNING write; expose its row only after commit.
     fn fetch_one_write<'e>(
         self,

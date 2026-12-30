@@ -103,13 +103,17 @@ pub(super) fn take(thread: &str, fork: &str, parallel: bool, request: Instant) -
         .remove(thread)
         .context("missing spawn measurements")?;
     phases.writes.retain(|w| w.at <= request);
-    ensure!(
-        phases
-            .writes
-            .iter()
-            .any(|w| w.operation == "edge" && w.failed == 0),
-        "missing SQLite edge write"
-    );
+    // Metadata failures can be best-effort. A child POST alone cannot prove
+    // that the storage work under measurement actually succeeded.
+    for operation in ["edge", "metadata", "history"] {
+        ensure!(
+            phases
+                .writes
+                .iter()
+                .any(|w| w.operation == operation && w.failed == 0),
+            "missing successful SQLite {operation} write"
+        );
+    }
     let times = &phases.times;
     ensure!(times.contains_key("fork_ns") == (fork == "all"));
     ensure!(

@@ -971,8 +971,7 @@ WHERE id = ?
         // read/modify/write is not atomic. Preserve non-null SQLite git fields here so
         // an explicit metadata update cannot be lost if a stale rollout upsert lands later.
         // Daybreak and project choices are insert-only here; explicit changes use their setters.
-        sqlx::query(
-            r#"
+        const UPSERT: &str = r#"
 INSERT INTO threads (
     id,
     rollout_path,
@@ -1057,8 +1056,24 @@ ON CONFLICT(id) DO UPDATE SET
     git_branch = COALESCE(threads.git_branch, excluded.git_branch),
     git_origin_url = COALESCE(threads.git_origin_url, excluded.git_origin_url),
     memory_mode = COALESCE(?, threads.memory_mode)
-            "#,
-        )
+            "#;
+        static WITH_EDGE_CHECK: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "{UPSERT} RETURNING EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ?)"
+            )
+        });
+        let spawn = matches!(
+            metadata.thread_source.as_ref(),
+            Some(codex_protocol::protocol::ThreadSource::Subagent)
+        );
+        let check_edge = spawn && self.sqlite.limits_spawn_writes();
+        let query = sqlx::query(if check_edge {
+            // Inspect the edge in this statement's write snapshot. Deletion
+            // or repair may change it between two consecutive metadata patches.
+            &WITH_EDGE_CHECK
+        } else {
+            UPSERT
+        })
         .bind(metadata.id.to_string())
         .bind(metadata.rollout_path.display().to_string())
         .bind(datetime_to_epoch_seconds(metadata.created_at))
@@ -1115,10 +1130,23 @@ ON CONFLICT(id) DO UPDATE SET
         .bind(recency_at.map(datetime_to_epoch_millis))
         .bind(recency_at.map(datetime_to_epoch_millis))
         .bind(recency_at.map(datetime_to_epoch_millis))
-        .bind(memory_mode)
-        .execute_with_admission(self.pool.as_ref(), matches!(metadata.thread_source.as_ref(), Some(codex_protocol::protocol::ThreadSource::Subagent))
-            .then_some((&self.sqlite, metadata.id, "metadata")))
-        .await?;
+        .bind(memory_mode);
+        if check_edge {
+            if query
+                .bind(metadata.id.to_string())
+                .upsert_with_edge_check(self.pool.as_ref(), &self.sqlite, metadata.id)
+                .await?
+            {
+                return Ok(());
+            }
+        } else {
+            query
+                .execute_with_admission(
+                    self.pool.as_ref(),
+                    spawn.then_some((&self.sqlite, metadata.id, "metadata")),
+                )
+                .await?;
+        }
         self.insert_thread_spawn_edge_from_source_if_absent(metadata.id, metadata.source.as_str())
             .await?;
         Ok(())
@@ -1247,7 +1275,7 @@ ON CONFLICT(id) DO UPDATE SET
     pub async fn has_thread_deletion_state(&self, id: ThreadId) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)
-                 OR EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ?1)",
+                 OR EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ?)",
         )
         .bind(id.to_string())
         .fetch_one(self.pool.as_ref())
@@ -4109,6 +4137,76 @@ mod tests {
             .expect("thread should exist");
         assert_eq!(persisted.tokens_used, 321);
         assert_eq!(persisted.updated_at, override_updated_at);
+    }
+
+    #[tokio::test]
+    async fn spawn_metadata_repairs_missing_links_and_skips_existing_links() -> Result<()> {
+        use crate::DirectionalThreadSpawnEdgeStatus::Closed;
+        use crate::DirectionalThreadSpawnEdgeStatus::Open;
+
+        let home = tempfile::tempdir()?;
+        let mut config = SqliteConfig::new_for_testing(home.path().abs());
+        config.set_spawn_write_limit(Some(std::num::NonZeroU16::MIN));
+        let runtime = StateRuntime::init(config, "test-provider".into()).await?;
+        let parent = ThreadId::new();
+        let child = ThreadId::new();
+        let mut metadata = test_thread_metadata(home.path(), child, home.path().to_path_buf());
+        metadata.thread_source = Some(codex_protocol::protocol::ThreadSource::Subagent);
+        metadata.source = serde_json::json!({
+            "subagent": { "thread_spawn": { "parent_thread_id": parent, "depth": 1 } }
+        })
+        .to_string();
+        runtime.upsert_thread(&metadata).await?;
+        assert_eq!(
+            runtime
+                .list_thread_spawn_children_with_status(parent, Open)
+                .await?,
+            vec![child]
+        );
+
+        // DO NOTHING would preserve the row but still attempt the write.
+        sqlx::query(
+            r#"
+CREATE TRIGGER reject_redundant_link BEFORE INSERT ON thread_spawn_edges
+WHEN EXISTS (SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = NEW.child_thread_id)
+BEGIN
+    SELECT RAISE(ABORT, 'duplicate edge write');
+END
+            "#,
+        )
+        .execute(runtime.pool.as_ref())
+        .await?;
+        metadata.title = "changed".into();
+        let (update, close) = tokio::join!(
+            runtime.upsert_thread(&metadata),
+            runtime.set_thread_spawn_edge_status(child, Closed),
+        );
+        update?;
+        close?;
+        runtime.upsert_thread(&metadata).await?;
+        assert_eq!(
+            runtime.get_thread(child).await?.map(|t| t.title),
+            Some(metadata.title.clone())
+        );
+        assert_eq!(
+            runtime
+                .list_thread_spawn_children_with_status(parent, Closed)
+                .await?,
+            vec![child]
+        );
+
+        sqlx::query("DELETE FROM thread_spawn_edges WHERE child_thread_id = ?")
+            .bind(child.to_string())
+            .execute(runtime.pool.as_ref())
+            .await?;
+        runtime.upsert_thread(&metadata).await?;
+        assert_eq!(
+            runtime
+                .list_thread_spawn_children_with_status(parent, Open)
+                .await?,
+            vec![child]
+        );
+        Ok(())
     }
 
     #[tokio::test]
