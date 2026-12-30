@@ -461,6 +461,10 @@ enum TurnContextBuildMode {
     /// Used for execution and initial context creation.
     Full,
 
+    /// Publishes the child's model selection, but leaves plugin and skill discovery
+    /// to the first execution turn. Replay never assembles tools or instructions.
+    SubagentReplay,
+
     /// Prepares the model connection or reviewer without updating shared model/multi-agent metadata.
     /// Warm-ups use tool definitions and existing history, so they can skip host skill discovery.
     StartupPrewarm,
@@ -1516,8 +1520,11 @@ impl Session {
                 &session_configuration.model_info_overrides,
             )
             .await;
-        let full_context = matches!(build_mode, TurnContextBuildMode::Full);
-        if full_context {
+        let publish_model = matches!(
+            build_mode,
+            TurnContextBuildMode::Full | TurnContextBuildMode::SubagentReplay
+        );
+        if publish_model {
             // Only execution and initial context creation publish model metadata.
             self.services
                 .thread_extension_data
@@ -1525,7 +1532,7 @@ impl Session {
         }
         let multi_agent_version = if self.isolation == SessionIsolation::Explicit {
             MultiAgentVersion::Disabled
-        } else if full_context {
+        } else if publish_model {
             self.resolve_multi_agent_version_for_model(&model_info, &per_turn_config)
         } else {
             per_turn_config.multi_agent_version_for_model(
@@ -1533,22 +1540,25 @@ impl Session {
                     .or(model_info.multi_agent_version),
             )
         };
-        let plugins_input = per_turn_config.plugins_config_input().with_skill_catalog(
-            (per_turn_config.include_skill_instructions
-                && per_turn_config.uses_grouped_skill_catalog(&model_info))
-            .then(|| per_turn_config.cwd.clone()),
-        );
-        let plugin_outcome = self
-            .services
-            .plugins_manager
-            .plugins_for_config(&plugins_input)
-            .await
-            .without_plugins(&session_configuration.disabled_plugin_ids);
+        let plugin_outcome = if matches!(build_mode, TurnContextBuildMode::SubagentReplay) {
+            Default::default()
+        } else {
+            let plugins_input = per_turn_config.plugins_config_input().with_skill_catalog(
+                (per_turn_config.include_skill_instructions
+                    && per_turn_config.uses_grouped_skill_catalog(&model_info))
+                .then(|| per_turn_config.cwd.clone()),
+            );
+            self.services
+                .plugins_manager
+                .plugins_for_config(&plugins_input)
+                .await
+                .without_plugins(&session_configuration.disabled_plugin_ids)
+        };
         let trusted_plugin_roots = TrustedPluginRoots::from_plugin_load_outcome(
             &plugin_outcome,
             per_turn_config.codex_home.as_path(),
         );
-        let skill_discovery = if !full_context
+        let skill_discovery = if !matches!(build_mode, TurnContextBuildMode::Full)
             || self.isolation == SessionIsolation::Explicit
             || crate::guardian::is_basic_session_source(&session_configuration.session_source)
             || (per_turn_config
@@ -1729,6 +1739,11 @@ impl Session {
     /// Builds a context without starting work or changing the current environments.
     pub(crate) async fn new_default_turn(&self) -> Arc<TurnContext> {
         self.new_default_turn_for(TurnContextBuildMode::Full).await
+    }
+
+    pub(super) async fn new_subagent_replay_context(&self) -> Arc<TurnContext> {
+        self.new_default_turn_for(TurnContextBuildMode::SubagentReplay)
+            .await
     }
 
     /// Captures current recording settings without discovering skills.

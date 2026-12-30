@@ -3978,10 +3978,25 @@ disabled_tools = [
     assert_eq!(expected, actual);
 }
 
+#[test_case::test_case(false; "regular fork")]
+#[test_case::test_case(true; "paginated subagent")]
 #[tokio::test]
-async fn record_initial_history_reconstructs_forked_transcript() {
+async fn record_initial_history_reconstructs_forked_transcript(subagent: bool) {
     let (session, turn_context) = make_session_and_context().await;
     let (rollout_items, expected) = sample_rollout(&session, &turn_context).await;
+    if subagent {
+        let mut state = session.state.lock().await;
+        let config = &mut state.session_configuration;
+        config.history_mode = ThreadHistoryMode::Paginated;
+        config.thread_source = Some(ThreadSource::Subagent);
+        config.session_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: ThreadId::new(),
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
+        });
+    }
 
     session
         .record_initial_history(InitialHistory::Forked(rollout_items))
@@ -5884,9 +5899,31 @@ enabled = false
         .await;
     assert!(prewarm.skills_snapshot().outcome().skills.is_empty());
 
+    let replay = session.new_subagent_replay_context().await;
+    assert!(replay.skills_snapshot().outcome().skills.is_empty());
+    assert!(
+        replay
+            .extension_data
+            .get::<crate::skills::HostSkillDiscovery>()
+            .is_none()
+    );
+    assert_eq!(
+        session.multi_agent_version(),
+        Some(replay.multi_agent_version)
+    );
+    let selected = session
+        .services
+        .thread_extension_data
+        .get::<ModelInfo>()
+        .expect("replay publishes the child's model");
+    assert!(Arc::ptr_eq(&selected, &replay.model_info().model));
+
     let child_turn = session
         .new_turn_with_default_settings("role-skill-turn".to_string(), Default::default())
         .await;
+    assert_eq!(child_turn.model_info(), replay.model_info());
+    assert_eq!(child_turn.history_mode, replay.history_mode);
+    assert_eq!(child_turn.multi_agent_version, replay.multi_agent_version);
     let skills_snapshot = child_turn.skills_snapshot();
     let child_skill = skills_snapshot
         .outcome()
