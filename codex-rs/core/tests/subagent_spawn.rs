@@ -11,6 +11,7 @@
 //! Filter for ^creation, for the breakdown of create_ns. The join includes persistence,
 //! state DB and auth/MCP startup. The remainder covers work outside session initialization.
 //! snapshot_reused is 1 for a validated sibling read, 0 for a load, and blank when disabled.
+//! flush_reused marks a sibling barrier covering this fork (blank when disabled).
 //! ^schedule, splits controller wall time into polling, wake-to-poll delay and remaining
 //! off-poll time (including waits on nested tasks). Edge is part of durability and parent
 //! flush/read are part of fork. The probe starts at first poll. Set SPAWN_EIGHT_ONLY=1
@@ -398,7 +399,7 @@ async fn run_scaling() -> Result<()> {
         cases.retain(|(count, _, _, parallel)| *count == 8 && *parallel);
     }
     println!(
-        "schedule,round,children,kb,fork,worker,parallel,polls,busy_ns,ready_ns,parked_ns,longest_ready_ns,edge_ns,flush_ns,read_ns"
+        "schedule,round,children,kb,fork,worker,parallel,polls,busy_ns,ready_ns,parked_ns,longest_ready_ns,edge_ns,flush_ns,read_ns,flush_reused"
     );
     println!(
         "spawn,round,children,kb,fork,worker,dispatch_ns,start_ns,finish_ns,request_ns,pending_peak,handler_peak,parallel"

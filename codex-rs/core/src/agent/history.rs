@@ -44,6 +44,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_thread_store::LoadThreadHistoryParams;
+use codex_thread_store::PersistContext;
 use std::sync::Arc;
 
 fn sanitize_forked_rollout_item(
@@ -425,21 +426,39 @@ pub(super) async fn prepare_forked_history(
         let reads = parent_thread
             .thread_extension_data()
             .get_or_init(super::fork_reads::ForkReads::default);
-        Some((child, reads.join().await))
+        Some((child, reads.join().await, reads))
     } else {
         None
     };
     // `record_conversation_items` only queues persistence writes asynchronously.
     // Flush before snapshotting store history for a fork.
     let flush_start = std::time::Instant::now();
-    parent_thread.ensure_rollout_materialized().await;
-    parent_thread.flush_rollout().await?;
+    let flush_reused = if let Some((_, _, reads)) = &read {
+        let reused = reads
+            .flush(async {
+                let materialized = parent_thread
+                    .session
+                    .try_ensure_rollout_materialized(PersistContext::Standard)
+                    .await;
+                if let Err(err) = &materialized {
+                    tracing::warn!("failed to materialize thread persistence: {err}");
+                }
+                parent_thread.flush_rollout().await?;
+                Ok(materialized.is_ok())
+            })
+            .await?;
+        Some(u128::from(reused))
+    } else {
+        parent_thread.ensure_rollout_materialized().await;
+        parent_thread.flush_rollout().await?;
+        None
+    };
     let read_start = std::time::Instant::now();
 
     let destination_history_mode = matches!(parent_history_mode, ThreadHistoryMode::Paginated)
         .then_some(ThreadHistoryMode::Paginated);
     let load = || load_agent_model_context(state, parent_thread_id, parent_history_mode);
-    let mut forked_rollout_items = if let Some((child, group)) = read {
+    let mut forked_rollout_items = if let Some((child, group, _)) = read {
         let (items, reused) =
             super::fork_reads::read(group, parent_thread_id, load, |revision| async move {
                 let params = LoadThreadHistoryParams {
@@ -463,6 +482,7 @@ pub(super) async fn prepare_forked_history(
         tracing::trace!(
             name: "agent.spawn.parent_history",
             child_thread_id = %child,
+            flush_reused,
             flush_ns = read_start.duration_since(flush_start).as_nanos(),
             read_ns = read_start.elapsed().as_nanos(),
         );

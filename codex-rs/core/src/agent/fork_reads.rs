@@ -1,11 +1,13 @@
 //! Coalesce overlapping reads of the same parent's paginated model context.
-//! Each caller still flushes its own writes and sanitizes its own owned items.
+//! A barrier can cover waiting siblings. Each child still sanitizes its own items.
 use codex_history::RolloutItem;
 use codex_protocol::ThreadId;
 use codex_protocol::error::Result as CodexResult;
 use codex_thread_store::StoredModelContext;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
 
@@ -14,12 +16,45 @@ use tokio::sync::OnceCell;
 type Reads = [OnceCell<StoredModelContext>; 2];
 
 #[derive(Default)]
-pub(super) struct ForkReads(Mutex<Weak<Reads>>);
+pub(super) struct ForkReads {
+    reads: Mutex<Weak<Reads>>,
+    requested: AtomicU64,
+    flushed: Mutex<u64>,
+}
 
 impl ForkReads {
+    /// Return whether an earlier waiter performed this caller's barrier. Register after
+    /// queuing the caller's writes. A leader snapshots the queue *before* starting I/O,
+    /// so a late arrival can never rely on a flush that might miss its writes.
+    pub(super) async fn flush(
+        &self,
+        barrier: impl Future<Output = std::io::Result<bool>>,
+    ) -> std::io::Result<bool> {
+        let Ok(ticket) = self
+            .requested
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+        else {
+            // Never wrap a ticket back into the completed range.
+            barrier.await?;
+            return Ok(false);
+        };
+        let mut flushed = self.flushed.lock().await;
+        if ticket < *flushed {
+            return Ok(true);
+        }
+        let through = self.requested.load(Ordering::Acquire);
+        // Cancellation or failure releases the lock without advancing the boundary.
+        // A best-effort materialization failure also leaves waiters free to retry.
+        let materialized = barrier.await?;
+        if materialized {
+            *flushed = through;
+        }
+        Ok(false)
+    }
+
     // The parent never keeps rollout data alive between bursts of concurrent forks.
     pub(super) async fn join(&self) -> Arc<Reads> {
-        let mut current = self.0.lock().await;
+        let mut current = self.reads.lock().await;
         if let Some(read) = current.upgrade() {
             return read;
         }

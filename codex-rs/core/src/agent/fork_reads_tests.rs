@@ -169,3 +169,48 @@ async fn missing_revision_or_wrong_parent_never_reuses_history() {
         assert!(!reused);
     }
 }
+
+#[tokio::test]
+async fn queued_forks_share_only_a_barrier_started_after_their_writes() {
+    let reads = ForkReads::default();
+    // Hold the writer until two siblings have registered their writes.
+    let writer = reads.flushed.lock().await;
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let mut first = Box::pin(reads.flush(async {
+        gate.await.expect("release first flush");
+        Ok(true)
+    }));
+    let mut second = Box::pin(reads.flush(async { panic!("already covered") }));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(writer);
+    assert!(futures::poll!(&mut first).is_pending());
+
+    // Simulate another tool call appending to the parent during the first flush.
+    let mut later = Box::pin(reads.flush(async { Ok(true) }));
+    assert!(futures::poll!(&mut later).is_pending());
+    release.send(()).expect("leader still waiting");
+    assert!(!first.await.expect("first flush"));
+    assert!(second.await.expect("covered by first"));
+    assert!(!later.await.expect("requires a new flush"));
+}
+
+#[tokio::test]
+async fn failed_or_cancelled_parent_barriers_do_not_cover_waiters() {
+    let reads = ForkReads::default();
+    let writer = reads.flushed.lock().await;
+    let mut cancelled = Box::pin(reads.flush(std::future::pending()));
+    let mut failed = Box::pin(reads.flush(async { Err(std::io::Error::other("flush failed")) }));
+    let mut incomplete = Box::pin(reads.flush(async { Ok(false) }));
+    let mut retry = Box::pin(reads.flush(async { Ok(true) }));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    assert!(futures::poll!(&mut failed).is_pending());
+    assert!(futures::poll!(&mut incomplete).is_pending());
+    assert!(futures::poll!(&mut retry).is_pending());
+    drop(writer);
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    assert!(failed.await.is_err());
+    assert!(!incomplete.await.expect("materialization failed"));
+    assert!(!retry.await.expect("retry succeeds"));
+}

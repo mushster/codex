@@ -92,6 +92,7 @@ pub(super) fn take(thread: &str, fork: &str, parallel: bool) -> Result<Phases> {
         init <= times["create_ns"],
         "session init exceeds child creation"
     );
+    ensure!(times.contains_key("flush_reused") == (parallel && fork == "all"));
     ensure!(times["edge_ns"] <= times["durability_ns"]);
     if fork == "all" {
         ensure!(times["flush_ns"] + times["read_ns"] <= times["fork_ns"]);
@@ -120,6 +121,7 @@ impl Phases {
             "edge_ns",
             "flush_ns",
             "read_ns",
+            "flush_reused",
         ]
         .map(|name| {
             self.times
