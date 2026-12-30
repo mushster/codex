@@ -53,9 +53,11 @@ async fn prepare_spawn_inputs(
         .multi_agent_version()
         .ok_or_else(|| CodexErr::InvalidRequest("missing invoking agent version".into()))?;
     let (initial_history, history_mode, dynamic_tools) = if options.fork_mode.is_some() {
-        let (history, mode) = prepare_forked_history(&state, &source, &options, &config, version)
-            .await
-            .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
+        let (history, mode) = prepare_forked_history(
+            &state, &source, &options, &config, version, /*local_child*/ None,
+        )
+        .await
+        .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
         (history, mode, Vec::new())
     } else {
         let (mode, tools) = fresh_child_history_and_tools(parent, &config, version).await;

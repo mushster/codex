@@ -10,6 +10,7 @@
 //! includes work outside the named phases. Concurrent children overlap in wall time.
 //! Filter for ^creation, for the breakdown of create_ns. The join includes persistence,
 //! state DB and auth/MCP startup. The remainder covers work outside session initialization.
+//! snapshot_reused is 1 for a validated sibling read, 0 for a load, and blank when disabled.
 //! Filter for ^summary, for nearest-rank batch percentiles in microseconds. Pending
 //! spans dispatch to finish, running spans start to finish. Both exclude the endpoint.
 
@@ -299,7 +300,7 @@ async fn batch(count: usize, kb: usize, fork: &'static str, parallel: bool) -> R
             let (request, thread) = arrivals.remove(&id).context("missing child request")?;
             let sample = Sample {
                 request,
-                phases: phases::take(&thread, fork)?,
+                phases: phases::take(&thread, fork, parallel)?,
                 id,
                 dispatch: trace.dispatched.context("missing dispatch")?,
                 start: trace.started.context("missing start")?,
@@ -379,7 +380,7 @@ async fn spawn_scaling() -> Result<()> {
         "phase,round,children,kb,fork,worker,parallel,residency_ns,fork_ns,create_ns,durability_ns,admission_ns,total_ns"
     );
     println!(
-        "creation,round,children,kb,fork,worker,parallel,setup_ns,join_ns,services_ns,history_ns,finish_ns,other_create_ns"
+        "creation,round,children,kb,fork,worker,parallel,setup_ns,join_ns,services_ns,history_ns,finish_ns,other_create_ns,snapshot_reused"
     );
     let mut results = BTreeMap::new();
     for round in 0..=repeats {

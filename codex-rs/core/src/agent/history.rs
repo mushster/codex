@@ -365,6 +365,7 @@ pub(super) async fn prepare_forked_history(
     options: &SpawnAgentOptions,
     config: &Config,
     multi_agent_version: MultiAgentVersion,
+    local_child: Option<ThreadId>,
 ) -> CodexResult<(InitialHistory, Option<ThreadHistoryMode>)> {
     if options.fork_parent_spawn_call_id.is_none() {
         return Err(CodexErr::Fatal(
@@ -416,6 +417,18 @@ pub(super) async fn prepare_forked_history(
         | (MultiAgentVersion::V2 | MultiAgentVersion::V3, _) => (None, None),
     };
     let parent_history_mode = parent_thread.session.history_mode().await;
+    let read = if let Some(child) = local_child
+        && multi_agent_version.uses_v2_runtime()
+        && parent_history_mode == ThreadHistoryMode::Paginated
+        && config.features.enabled(Feature::MultiAgentV2ParallelSpawn)
+    {
+        let reads = parent_thread
+            .thread_extension_data()
+            .get_or_init(super::fork_reads::ForkReads::default);
+        Some((child, reads.join().await))
+    } else {
+        None
+    };
     // `record_conversation_items` only queues persistence writes asynchronously.
     // Flush before snapshotting store history for a fork.
     parent_thread.ensure_rollout_materialized().await;
@@ -423,10 +436,26 @@ pub(super) async fn prepare_forked_history(
 
     let destination_history_mode = matches!(parent_history_mode, ThreadHistoryMode::Paginated)
         .then_some(ThreadHistoryMode::Paginated);
-    let mut forked_rollout_items =
-        load_agent_model_context(state, parent_thread_id, parent_history_mode)
-            .await?
-            .items;
+    let load = || load_agent_model_context(state, parent_thread_id, parent_history_mode);
+    let mut forked_rollout_items = if let Some((child, group)) = read {
+        let (items, reused) =
+            super::fork_reads::read(group, parent_thread_id, load, |revision| async move {
+                let params = LoadThreadHistoryParams {
+                    thread_id: parent_thread_id,
+                    include_archived: true,
+                };
+                state
+                    .thread_store
+                    .is_model_context_current(params, revision)
+                    .await
+                    .unwrap_or(false)
+            })
+            .await?;
+        tracing::trace!(name: "agent.spawn.fork_read", child_thread_id = %child, reused = u128::from(reused));
+        items
+    } else {
+        load().await?.items
+    };
 
     let multi_agent_v2_usage_hint_texts_to_filter: Vec<String> =
         if multi_agent_version.uses_v2_runtime() {

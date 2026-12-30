@@ -912,6 +912,7 @@ impl LocalAgentControl {
                     &options,
                     &config,
                     multi_agent_version,
+                    Some(child_thread_id),
                 )
                 .await
                 .map_err(|err| err.with_agent_context(AgentErrorContext::ForkHistory))?;
