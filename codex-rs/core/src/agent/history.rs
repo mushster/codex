@@ -431,8 +431,10 @@ pub(super) async fn prepare_forked_history(
     };
     // `record_conversation_items` only queues persistence writes asynchronously.
     // Flush before snapshotting store history for a fork.
+    let flush_start = std::time::Instant::now();
     parent_thread.ensure_rollout_materialized().await;
     parent_thread.flush_rollout().await?;
+    let read_start = std::time::Instant::now();
 
     let destination_history_mode = matches!(parent_history_mode, ThreadHistoryMode::Paginated)
         .then_some(ThreadHistoryMode::Paginated);
@@ -457,6 +459,14 @@ pub(super) async fn prepare_forked_history(
         load().await?.items
     };
 
+    if let Some(child) = local_child {
+        tracing::trace!(
+            name: "agent.spawn.parent_history",
+            child_thread_id = %child,
+            flush_ns = read_start.duration_since(flush_start).as_nanos(),
+            read_ns = read_start.elapsed().as_nanos(),
+        );
+    }
     let multi_agent_v2_usage_hint_texts_to_filter: Vec<String> =
         if multi_agent_version.uses_v2_runtime() {
             let parent_config = parent_thread.session.get_config().await;

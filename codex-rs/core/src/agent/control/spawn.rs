@@ -1106,6 +1106,7 @@ impl LocalAgentControl {
             residency_ns = residency_reservation.map(|d| d.as_nanos()),
             fork_ns = fork_context.map(|d| d.as_nanos()),
             create_ns = child_create.as_nanos(),
+            edge_ns = edge_write.as_nanos(),
             durability_ns = durability_wait.as_nanos(),
             admission_ns = input_admission.as_nanos(),
             total_ns = total.as_nanos(),

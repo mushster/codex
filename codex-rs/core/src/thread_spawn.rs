@@ -2,6 +2,8 @@
 //!
 //! Callers supply captured step settings; the configured agent backend owns child lifetimes.
 
+mod scheduling;
+
 use crate::agent::api::AgentInput;
 use crate::agent::api::SpawnRequest;
 use crate::agent::child_config::SpawnConfigOptions;
@@ -137,7 +139,24 @@ pub(crate) async fn spawn(
         source: settings.source,
         options: settings.options,
     };
-    let (agent, config) = session.services.agent_control.spawn(request).await?;
+    let spawn = session.services.agent_control.spawn(request);
+    let (agent, config) = if tracing::enabled!(target: "codex.spawn.schedule", tracing::Level::TRACE)
+    {
+        let mut schedule = scheduling::Schedule::default();
+        let result = schedule.measure(spawn).await?;
+        tracing::trace!(
+            target: "codex.spawn.schedule",
+            child_thread_id = %result.0.thread_id,
+            polls = schedule.polls,
+            busy_ns = schedule.busy,
+            ready_ns = schedule.ready,
+            parked_ns = schedule.parked,
+            longest_ready_ns = schedule.longest_ready,
+        );
+        result
+    } else {
+        spawn.await?
+    };
     step_context
         .turn
         .session_telemetry

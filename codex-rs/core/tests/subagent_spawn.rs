@@ -11,6 +11,11 @@
 //! Filter for ^creation, for the breakdown of create_ns. The join includes persistence,
 //! state DB and auth/MCP startup. The remainder covers work outside session initialization.
 //! snapshot_reused is 1 for a validated sibling read, 0 for a load, and blank when disabled.
+//! ^schedule, splits controller wall time into polling, wake-to-poll delay and remaining
+//! off-poll time (including waits on nested tasks). Edge is part of durability and parent
+//! flush/read are part of fork. The probe starts at first poll. Set SPAWN_EIGHT_ONLY=1
+//! for parallel eight-child cases, SPAWN_WORKERS to vary Tokio workers (default four)
+//! or SPAWN_EVENT_INTERVAL to change how often workers check I/O and timers.
 //! Filter for ^summary, for nearest-rank batch percentiles in microseconds. Pending
 //! spans dispatch to finish, running spans start to finish. Both exclude the endpoint.
 
@@ -357,9 +362,24 @@ async fn verify_spawn_trace() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[ignore = "local latency benchmark"]
-async fn spawn_scaling() -> Result<()> {
+fn spawn_scaling() -> Result<()> {
+    let workers = std::env::var("SPAWN_WORKERS")
+        .unwrap_or_else(|_| "4".into())
+        .parse()?;
+    ensure!(workers > 0);
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.worker_threads(workers).enable_all();
+    if let Ok(value) = std::env::var("SPAWN_EVENT_INTERVAL") {
+        let interval = value.parse()?;
+        ensure!(interval > 0);
+        runtime.event_interval(interval);
+    }
+    runtime.build()?.block_on(run_scaling())
+}
+
+async fn run_scaling() -> Result<()> {
     let repeats = std::env::var("SPAWN_REPEATS")
         .unwrap_or_else(|_| "30".into())
         .parse::<usize>()?;
@@ -374,6 +394,12 @@ async fn spawn_scaling() -> Result<()> {
             }
         }
     }
+    if std::env::var("SPAWN_EIGHT_ONLY").as_deref() == Ok("1") {
+        cases.retain(|(count, _, _, parallel)| *count == 8 && *parallel);
+    }
+    println!(
+        "schedule,round,children,kb,fork,worker,parallel,polls,busy_ns,ready_ns,parked_ns,longest_ready_ns,edge_ns,flush_ns,read_ns"
+    );
     println!(
         "spawn,round,children,kb,fork,worker,dispatch_ns,start_ns,finish_ns,request_ns,pending_peak,handler_peak,parallel"
     );
@@ -410,6 +436,11 @@ async fn spawn_scaling() -> Result<()> {
                     ns(s.start),
                     ns(s.end),
                     ns(s.request)
+                );
+                println!(
+                    "schedule,{round},{count},{kb},{fork},{},{parallel},{}",
+                    s.id,
+                    s.phases.schedule_csv()
                 );
                 println!(
                     "phase,{round},{count},{kb},{fork},{},{parallel},{}",
