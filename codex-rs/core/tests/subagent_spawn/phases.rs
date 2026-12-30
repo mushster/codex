@@ -51,8 +51,11 @@ pub(super) fn install() {
         let filter = tracing_subscriber::filter::filter_fn(|meta| {
             matches!(
                 meta.name(),
-                "agent.spawn.phases" | "agent.spawn.session_init" | "agent.spawn.fork_read"
-            )
+                "agent.spawn.phases"
+                    | "agent.spawn.parent_history"
+                    | "agent.spawn.session_init"
+                    | "agent.spawn.fork_read"
+            ) || meta.target() == "codex.spawn.schedule"
         });
         tracing::subscriber::set_global_default(
             tracing_subscriber::registry().with(filter).with(Capture),
@@ -89,6 +92,12 @@ pub(super) fn take(thread: &str, fork: &str, parallel: bool) -> Result<Phases> {
         init <= times["create_ns"],
         "session init exceeds child creation"
     );
+    ensure!(times["edge_ns"] <= times["durability_ns"]);
+    if fork == "all" {
+        ensure!(times["flush_ns"] + times["read_ns"] <= times["fork_ns"]);
+    }
+    ensure!(times["polls"] > 0 && times["longest_ready_ns"] <= times["ready_ns"]);
+    ensure!(times["busy_ns"] + times["ready_ns"] + times["parked_ns"] >= times["total_ns"]);
     Ok(phases)
 }
 
@@ -101,6 +110,26 @@ const INIT_PHASES: [&str; 5] = [
 ];
 
 impl Phases {
+    pub(super) fn schedule_csv(&self) -> String {
+        [
+            "polls",
+            "busy_ns",
+            "ready_ns",
+            "parked_ns",
+            "longest_ready_ns",
+            "edge_ns",
+            "flush_ns",
+            "read_ns",
+        ]
+        .map(|name| {
+            self.times
+                .get(name)
+                .map(u128::to_string)
+                .unwrap_or_default()
+        })
+        .join(",")
+    }
+
     pub(super) fn creation_csv(&self) -> String {
         let parts = INIT_PHASES.map(|name| self.times[name]);
         let other = self.times["create_ns"] - parts.iter().sum::<u128>();
