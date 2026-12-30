@@ -1,0 +1,82 @@
+//! Correlate the controller's successful-spawn measurements with child POSTs.
+//! The subscriber is process-wide because spawn tasks can migrate between Tokio workers.
+use super::*;
+use tracing::field::Field;
+use tracing::field::Visit;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::SubscriberExt;
+
+static EVENTS: Mutex<BTreeMap<String, Phases>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+pub(super) struct Phases {
+    thread: String,
+    times: BTreeMap<&'static str, u128>,
+}
+
+impl Visit for Phases {
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        self.times.insert(field.name(), value);
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "child_thread_id" {
+            self.thread = format!("{value:?}");
+        }
+    }
+}
+
+struct Capture;
+
+impl<S: tracing::Subscriber> Layer<S> for Capture {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut phases = Phases::default();
+        event.record(&mut phases);
+        let id = std::mem::take(&mut phases.thread);
+        let previous = EVENTS.lock().expect("phase lock").insert(id, phases);
+        assert!(previous.is_none(), "duplicate spawn measurements");
+    }
+}
+
+pub(super) fn install() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let filter =
+            tracing_subscriber::filter::filter_fn(|meta| meta.name() == "agent.spawn.phases");
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(filter).with(Capture),
+        )
+        .expect("spawn phase subscriber");
+    });
+}
+
+pub(super) fn take(thread: &str, fork: &str) -> Result<Phases> {
+    let phases = EVENTS
+        .lock()
+        .expect("phase lock")
+        .remove(thread)
+        .context("missing spawn measurements")?;
+    let times = &phases.times;
+    ensure!(times.contains_key("fork_ns") == (fork == "all"));
+    let mut sum = times.get("fork_ns").copied().unwrap_or_default();
+    for name in ["residency_ns", "create_ns", "durability_ns", "admission_ns"] {
+        sum += times.get(name).with_context(|| format!("missing {name}"))?;
+    }
+    ensure!(
+        sum <= *times.get("total_ns").context("missing total")?,
+        "overlapping phases"
+    );
+    Ok(phases)
+}
+
+impl Phases {
+    pub(super) fn csv(&self) -> String {
+        let t = &self.times;
+        // A fresh child has no fork measurement. Leave it blank rather than reporting zero.
+        let fork = t.get("fork_ns").map(u128::to_string).unwrap_or_default();
+        format!(
+            "{},{fork},{},{},{},{}",
+            t["residency_ns"], t["create_ns"], t["durability_ns"], t["admission_ns"], t["total_ns"]
+        )
+    }
+}

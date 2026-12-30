@@ -1098,6 +1098,17 @@ impl LocalAgentControl {
             .thread
             .session_telemetry()
             .with_product_sku(product_sku.as_deref());
+        let total = spawn_started_at.elapsed();
+        tracing::trace!(
+            name: "agent.spawn.phases",
+            child_thread_id = %new_thread.thread_id,
+            residency_ns = residency_reservation.map(|d| d.as_nanos()),
+            fork_ns = fork_context.map(|d| d.as_nanos()),
+            create_ns = child_create.as_nanos(),
+            durability_ns = durability_wait.as_nanos(),
+            admission_ns = input_admission.as_nanos(),
+            total_ns = total.as_nanos(),
+        );
         record_spawn_success(
             &session_telemetry,
             options.fork_mode.as_ref(),
@@ -1109,7 +1120,7 @@ impl LocalAgentControl {
                 child_create,
                 durability_wait,
                 input_admission,
-                total: spawn_started_at.elapsed(),
+                total,
             },
         );
         Ok((agent, config))
