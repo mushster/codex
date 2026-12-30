@@ -3,7 +3,10 @@ use super::*;
 use crate::tools::handlers::multi_agents_spec::create_list_agents_tool;
 use codex_tools::ToolSpec;
 
-pub(crate) struct Handler;
+#[derive(Default)]
+pub(crate) struct Handler {
+    pub(crate) wait_for_spawns: bool,
+}
 
 impl ToolExecutor<ToolInvocation> for Handler {
     fn tool_name(&self) -> ToolName {
@@ -11,7 +14,8 @@ impl ToolExecutor<ToolInvocation> for Handler {
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
-        true
+        // An exclusive listing cannot race an admitted batch of sibling registrations.
+        !self.wait_for_spawns
     }
 
     fn spec(&self) -> ToolSpec {
