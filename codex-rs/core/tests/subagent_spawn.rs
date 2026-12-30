@@ -8,6 +8,8 @@
 //! Request measures the arrival of the full child POST, including prompt serialization.
 //! Filter for ^phase, for per-child controller durations in nanoseconds. The total
 //! includes work outside the named phases. Concurrent children overlap in wall time.
+//! Filter for ^creation, for the breakdown of create_ns. The join includes persistence,
+//! state DB and auth/MCP startup. The remainder covers work outside session initialization.
 //! Filter for ^summary, for nearest-rank batch percentiles in microseconds. Pending
 //! spans dispatch to finish, running spans start to finish. Both exclude the endpoint.
 
@@ -376,6 +378,9 @@ async fn spawn_scaling() -> Result<()> {
     println!(
         "phase,round,children,kb,fork,worker,parallel,residency_ns,fork_ns,create_ns,durability_ns,admission_ns,total_ns"
     );
+    println!(
+        "creation,round,children,kb,fork,worker,parallel,setup_ns,join_ns,services_ns,history_ns,finish_ns,other_create_ns"
+    );
     let mut results = BTreeMap::new();
     for round in 0..=repeats {
         // Interleave configurations and rotate their order. Discard one complete warm-up.
@@ -408,6 +413,11 @@ async fn spawn_scaling() -> Result<()> {
                     "phase,{round},{count},{kb},{fork},{},{parallel},{}",
                     s.id,
                     s.phases.csv()
+                );
+                println!(
+                    "creation,{round},{count},{kb},{fork},{},{parallel},{}",
+                    s.id,
+                    s.phases.creation_csv()
                 );
             }
             let (requests, finishes, queued, overlap) = results
