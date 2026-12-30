@@ -51,7 +51,7 @@ pub(super) fn install() {
         let filter = tracing_subscriber::filter::filter_fn(|meta| {
             matches!(
                 meta.name(),
-                "agent.spawn.phases" | "agent.spawn.session_init"
+                "agent.spawn.phases" | "agent.spawn.session_init" | "agent.spawn.fork_read"
             )
         });
         tracing::subscriber::set_global_default(
@@ -61,7 +61,7 @@ pub(super) fn install() {
     });
 }
 
-pub(super) fn take(thread: &str, fork: &str) -> Result<Phases> {
+pub(super) fn take(thread: &str, fork: &str, parallel: bool) -> Result<Phases> {
     let phases = EVENTS
         .lock()
         .expect("phase lock")
@@ -69,6 +69,10 @@ pub(super) fn take(thread: &str, fork: &str) -> Result<Phases> {
         .context("missing spawn measurements")?;
     let times = &phases.times;
     ensure!(times.contains_key("fork_ns") == (fork == "all"));
+    ensure!(
+        times.contains_key("reused") == (parallel && fork == "all"),
+        "unexpected snapshot path"
+    );
     let mut sum = times.get("fork_ns").copied().unwrap_or_default();
     for name in ["residency_ns", "create_ns", "durability_ns", "admission_ns"] {
         sum += times.get(name).with_context(|| format!("missing {name}"))?;
@@ -101,7 +105,12 @@ impl Phases {
         let parts = INIT_PHASES.map(|name| self.times[name]);
         let other = self.times["create_ns"] - parts.iter().sum::<u128>();
         let [setup, join, services, history, finish] = parts;
-        format!("{setup},{join},{services},{history},{finish},{other}")
+        let reused = self
+            .times
+            .get("reused")
+            .map(u128::to_string)
+            .unwrap_or_default();
+        format!("{setup},{join},{services},{history},{finish},{other},{reused}")
     }
 
     pub(super) fn csv(&self) -> String {
