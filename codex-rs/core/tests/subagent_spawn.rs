@@ -6,6 +6,8 @@
 //! Each row uses the first dispatch in that batch as time zero.
 //! Dispatch precedes admission. Start and finish bracket the handler inside the gate.
 //! Request measures the arrival of the full child POST, including prompt serialization.
+//! Filter for ^phase, for per-child controller durations in nanoseconds. The total
+//! includes work outside the named phases. Concurrent children overlap in wall time.
 //! Filter for ^summary, for nearest-rank batch percentiles in microseconds. Pending
 //! spans dispatch to finish, running spans start to finish. Both exclude the endpoint.
 
@@ -43,6 +45,8 @@ use pretty_assertions::assert_eq;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+#[path = "subagent_spawn/phases.rs"]
+mod phases;
 #[path = "subagent_spawn/races.rs"]
 mod races;
 
@@ -94,6 +98,7 @@ struct Sample {
     start: Instant,
     end: Instant,
     request: Instant,
+    phases: phases::Phases,
 }
 
 fn calls(
@@ -194,6 +199,7 @@ fn fixture(parallel: bool) -> TestCodexBuilder {
 }
 
 async fn batch(count: usize, kb: usize, fork: &'static str, parallel: bool) -> Result<Vec<Sample>> {
+    phases::install();
     let (server, releases) = gated_server(
         count,
         parent_response(calls(count, fork, false, |_| "Report ready.".to_string())),
@@ -256,7 +262,9 @@ async fn batch(count: usize, kb: usize, fork: &'static str, parallel: bool) -> R
                 .and_then(|path| path.strip_prefix("/root/"))
                 .context("missing child task path")?;
             ensure!(
-                arrivals.insert(id.to_owned(), at).is_none(),
+                arrivals
+                    .insert(id.to_owned(), (at, thread.to_owned()))
+                    .is_none(),
                 "duplicate child"
             );
         }
@@ -286,8 +294,10 @@ async fn batch(count: usize, kb: usize, fork: &'static str, parallel: bool) -> R
     calls
         .into_iter()
         .map(|(id, trace)| {
+            let (request, thread) = arrivals.remove(&id).context("missing child request")?;
             let sample = Sample {
-                request: arrivals.remove(&id).context("missing child request")?,
+                request,
+                phases: phases::take(&thread, fork)?,
                 id,
                 dispatch: trace.dispatched.context("missing dispatch")?,
                 start: trace.started.context("missing start")?,
@@ -324,6 +334,7 @@ fn distinguishes_queued_and_overlapping_calls() {
         start: at(start),
         end: at(end),
         request: at(end),
+        phases: phases::Phases::default(),
     };
     let samples = [call(0, 2), call(2, 4), call(3, 5)];
     assert_eq!(peak(&samples, |s| s.dispatch), 3);
@@ -362,6 +373,9 @@ async fn spawn_scaling() -> Result<()> {
     println!(
         "spawn,round,children,kb,fork,worker,dispatch_ns,start_ns,finish_ns,request_ns,pending_peak,handler_peak,parallel"
     );
+    println!(
+        "phase,round,children,kb,fork,worker,parallel,residency_ns,fork_ns,create_ns,durability_ns,admission_ns,total_ns"
+    );
     let mut results = BTreeMap::new();
     for round in 0..=repeats {
         // Interleave configurations and rotate their order. Discard one complete warm-up.
@@ -389,6 +403,11 @@ async fn spawn_scaling() -> Result<()> {
                     ns(s.start),
                     ns(s.end),
                     ns(s.request)
+                );
+                println!(
+                    "phase,{round},{count},{kb},{fork},{},{parallel},{}",
+                    s.id,
+                    s.phases.csv()
                 );
             }
             let (requests, finishes, queued, overlap) = results
