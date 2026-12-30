@@ -12,6 +12,7 @@ use crate::ThreadAttachmentOwner;
 use crate::ThreadAttachmentOwnerPage;
 use crate::runtime::test_support::test_thread_metadata;
 use crate::runtime::test_support::unique_temp_dir;
+use crate::sqlite::SqlitePoolWriteExt;
 use anyhow::Result;
 use chrono::Utc;
 use codex_protocol::ThreadId;
@@ -22,12 +23,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 async fn runtime_with_threads(count: usize) -> Result<(Arc<StateRuntime>, PathBuf, Vec<ThreadId>)> {
+    runtime_with_writers(count, None).await
+}
+
+async fn runtime_with_writers(
+    count: usize,
+    limit: Option<std::num::NonZeroU16>,
+) -> Result<(Arc<StateRuntime>, PathBuf, Vec<ThreadId>)> {
     let codex_home = unique_temp_dir();
-    let runtime = StateRuntime::init(
-        crate::SqliteConfig::new_for_testing(codex_home.as_path().abs()),
-        "test-provider".to_string(),
-    )
-    .await?;
+    let mut config = crate::SqliteConfig::new_for_testing(codex_home.as_path().abs());
+    config.set_spawn_write_limit(limit);
+    let runtime = StateRuntime::init(config, "test-provider".to_string()).await?;
     let mut thread_ids = Vec::with_capacity(count);
     for _ in 0..count {
         let thread_id = ThreadId::new();
@@ -44,8 +50,54 @@ async fn runtime_with_threads(count: usize) -> Result<(Arc<StateRuntime>, PathBu
 }
 
 #[tokio::test]
+async fn empty_copy_uses_one_committed_snapshot_without_waiting_for_a_writer() -> Result<()> {
+    let (runtime, _home, threads) = runtime_with_writers(3, std::num::NonZeroU16::new(1)).await?;
+    let source = threads[0];
+    let missing = ThreadId::new();
+    let error = runtime
+        .copy_thread_attachments(source, missing)
+        .await
+        .expect_err("missing destination");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("thread not found: {missing}"))
+    );
+
+    // A pending insert is invisible to the first fork. The next fork must
+    // observe it after commit, even though the first saw an empty source.
+    let mut writer = runtime.pool.begin_immediate().await?;
+    sqlx::query(
+        "INSERT INTO thread_attachments (id, thread_id, attachment_type, identity_key, payload, created_at) VALUES (?, ?, 'document', 'first', '{}', 0)",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(source.to_string())
+    .execute(&mut *writer)
+    .await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        runtime.copy_thread_attachments(source, threads[1]),
+    )
+    .await??;
+    writer.commit().await?;
+    runtime.copy_thread_attachments(source, threads[2]).await?;
+    for (thread, expected) in [(threads[1], 0), (threads[2], 1)] {
+        let page = runtime.list_thread_attachments(thread, None, 10).await?;
+        assert_eq!(page.attachments.len(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn copying_attachments_is_atomic_and_independent() -> Result<()> {
-    let (runtime, _codex_home, thread_ids) = runtime_with_threads(/*count*/ 2).await?;
+    for limit in [None, std::num::NonZeroU16::new(1)] {
+        check_atomic_copy(limit).await?;
+    }
+    Ok(())
+}
+
+async fn check_atomic_copy(limit: Option<std::num::NonZeroU16>) -> Result<()> {
+    let (runtime, _codex_home, thread_ids) = runtime_with_writers(/*count*/ 2, limit).await?;
     let source = thread_ids[0];
     let destination = thread_ids[1];
     for key in ["first", "second"] {

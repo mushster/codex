@@ -24,6 +24,7 @@ use sqlx::QueryBuilder;
 use sqlx::Row;
 use sqlx::Sqlite;
 use sqlx::sqlite::SqliteRow;
+use std::time::Instant;
 use uuid::Uuid;
 
 impl StateRuntime {
@@ -33,8 +34,43 @@ impl StateRuntime {
         source_thread_id: ThreadId,
         destination_thread_id: ThreadId,
     ) -> anyhow::Result<()> {
-        let mut transaction = self.pool.begin_immediate().await?;
+        let start = Instant::now();
+        let record_copy = |probed: Instant, acquired: Instant, count: usize, skipped: bool| {
+            let end = if skipped { probed } else { Instant::now() };
+            tracing::trace!(
+                name: "agent.spawn.attachments",
+                child_thread_id = %destination_thread_id,
+                attachment_probe_ns = probed.duration_since(start).as_nanos(),
+                attachment_wait_ns = acquired.duration_since(probed).as_nanos(),
+                attachment_write_ns = end.duration_since(acquired).as_nanos(),
+                attachment_total_ns = end.duration_since(start).as_nanos(),
+                attachment_rows = count as u128,
+                attachment_skipped = u128::from(skipped),
+            );
+        };
         let destination = destination_thread_id.to_string();
+        // Only an empty copy can finish at this read snapshot. Check both facts in
+        // one statement so a concurrent add cannot fall between separate reads.
+        // Otherwise revalidate both under the writer lock, without upgrading a read.
+        let probed = if self.sqlite.limits_spawn_writes() {
+            let has_rows = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM thread_attachments WHERE thread_id = ?) FROM threads WHERE id = ?",
+            )
+            .bind(source_thread_id.to_string())
+            .bind(&destination)
+            .fetch_optional(self.pool.as_ref())
+            .await?;
+            let now = Instant::now();
+            if has_rows == Some(false) {
+                record_copy(now, now, 0, true);
+                return Ok(());
+            }
+            now
+        } else {
+            start
+        };
+        let mut transaction = self.pool.begin_immediate().await?;
+        let acquired = Instant::now();
         let exists = sqlx::query_scalar::<_, i64>("SELECT 1 FROM threads WHERE id = ?")
             .bind(&destination)
             .fetch_optional(&mut *transaction)
@@ -50,6 +86,7 @@ impl StateRuntime {
         .fetch_all(&mut *transaction)
         .await?;
         let created_at = Utc::now().timestamp();
+        let count = rows.len();
         for row in rows {
             sqlx::query(
                 "INSERT INTO thread_attachments (id, thread_id, attachment_type, identity_key, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -64,6 +101,7 @@ impl StateRuntime {
             .await?;
         }
         transaction.commit().await?;
+        record_copy(probed, acquired, count, false);
         Ok(())
     }
 
