@@ -6578,10 +6578,26 @@ impl Session {
             )
             .await;
         }
-        // Persist state only after any model-visible context generated from it.
+        // Keep model-visible items ahead of their checkpoint. A paginated child
+        // can append both adjacent checkpoint records under the same writer lock.
+        let mut rollout_items = Vec::new();
         if let Some(world_state_item) = world_state_item {
-            self.persist_rollout_items(&[RolloutItem::WorldState(world_state_item)])
-                .await;
+            let world = RolloutItem::WorldState(world_state_item);
+            if !only_world_state_changed
+                && matches!(turn_context.history_mode, ThreadHistoryMode::Paginated)
+                && matches!(
+                    turn_context.session_source,
+                    SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+                )
+                && turn_context
+                    .config
+                    .features
+                    .enabled(Feature::MultiAgentV2ParallelSpawn)
+            {
+                rollout_items.push(world);
+            } else {
+                self.persist_rollout_items(&[world]).await;
+            }
         }
         // A snapshot-only change does not require a duplicate TurnContext record.
         if only_world_state_changed {
@@ -6601,7 +6617,7 @@ impl Session {
         } else {
             None
         };
-        let mut rollout_items = vec![RolloutItem::TurnContext(turn_context_item.clone())];
+        rollout_items.push(RolloutItem::TurnContext(turn_context_item.clone()));
         if checkpoint {
             rollout_items.push(RolloutItem::EventMsg(
                 thread_settings::applied_event(self).await,

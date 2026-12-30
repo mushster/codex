@@ -240,6 +240,7 @@ async fn batch(
     fork: &'static str,
     parallel: bool,
     window: Option<usize>,
+    verify_checkpoint: bool,
 ) -> Result<Vec<Sample>> {
     phases::install();
     let (server, releases) = gated_server(
@@ -328,6 +329,22 @@ async fn batch(
     for _ in 0..count {
         let child = test.thread_manager.get_thread(created.try_recv()?).await?;
         wait_for_successful_turn(&child).await;
+        if verify_checkpoint {
+            use codex_rollout::RolloutItem;
+            use codex_rollout::RolloutRecorder;
+
+            let path = child.rollout_path().context("missing child rollout")?;
+            let (items, _, errors) = RolloutRecorder::load_rollout_items(&path).await?;
+            ensure!(errors == 0, "unreadable child checkpoint");
+            let i = items
+                .iter()
+                .rposition(|item| matches!(item, RolloutItem::TurnContext(_)))
+                .context("missing child turn context")?;
+            ensure!(
+                i > 0 && matches!(items[i - 1], RolloutItem::WorldState(_)),
+                "world state must precede turn context"
+            );
+        }
     }
     let report = test
         .thread_manager
@@ -393,10 +410,10 @@ fn distinguishes_queued_and_overlapping_calls() {
 async fn verify_spawn_trace() -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     for fork in ["none", "all"] {
-        let serial = batch(2, 4, fork, false, None).await?;
+        let serial = batch(2, 4, fork, false, None, /*verify_checkpoint*/ true).await?;
         assert_eq!(peak(&serial, |s| s.start), 1);
-        batch(4, 4, fork, true, None).await?;
-        let limited = batch(4, 4, fork, true, Some(2)).await?;
+        batch(4, 4, fork, true, None, /*verify_checkpoint*/ true).await?;
+        let limited = batch(4, 4, fork, true, Some(2), /*verify_checkpoint*/ true).await?;
         assert!(peak(&limited, |s| s.start) <= 2);
     }
     Ok(())
@@ -470,6 +487,7 @@ async fn run_scaling() -> Result<()> {
                 fork,
                 parallel,
                 if parallel { window } else { None },
+                /*verify_checkpoint*/ false,
             )
             .await
             .with_context(|| {

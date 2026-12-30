@@ -255,6 +255,10 @@ impl SqliteConfig {
             limit.map(|n| Arc::new(tokio::sync::Semaphore::new(usize::from(n.get()))));
     }
 
+    pub(crate) fn limits_spawn_writes(&self) -> bool {
+        self.spawn_writers.is_some()
+    }
+
     pub fn new_for_testing(sqlite_home: AbsolutePathBuf) -> Self {
         Self::from_sqlite_home_with_nfs_enforcement(
             sqlite_home,
